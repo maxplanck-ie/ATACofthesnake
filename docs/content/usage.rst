@@ -78,7 +78,7 @@ Comparison
 
 The actual comparison/analysis to be made needs to be specified in a separate YAML file.
 It is possible to request multiple analyses in one file. Multiple comparison files in a single run are not possible.
-Three different types of analyses can be requested, simple two-group comparisons, an LRT test, and a timecourse analysis.
+Three different types of analyses can be requested, simple two-group comparisons, a reduced-model test, and a timecourse analysis.
 Note that all the requested analyses need to have a unique comparison_name. If not, only the last entry will be performed.
 
 Twogroup comparisons
@@ -145,34 +145,36 @@ Included are a table with the results of the differential testing (standard edge
 Keep in mind that the group label is set irrespective of the FDR, so filter first before you interpret the group labels. Additionally, an MAplot is generated, and potentially a heatmap too (depending on the number of differential sites).
 The cut offs to call something a differential peak can be set by arguments in the ATAC command, with `--fdr_cutoff` (1e-3 by default), and `--lfc_cutoff` (0 by default). An lfc_cutoff of 2 would classify peaks with their estimated fold change either higher than 2 or lower than -2 as differential.
 
-LRT
-"""
+Reduced-model test
+""""""""""""""""""
 
-A second comparison type that can be requested in the comparison YAML file is an LRT test.
-This allows a simple way to test multiple factors at the same time. Requesting an LRT can be done as such:
+A second comparison type that can be requested in the comparison YAML file is a reduced-model test.
+This allows a simple way to test multiple factors at the same time, by comparing a full design to a reduced (nested) one. It can be requested as such:
 
 .. code:: yaml
 
    comparison_name:
-     type: lrt
+     type: reduced
      design: ~celltype*drug
      reduced: ~drug
 
 Above design will test for peaks that are differentially accessible between celltypes.
 If celltype itself has only two levels, this is equivalent to a two-group comparison. However, if there are more than two celltypes, this will test for any difference between the celltypes, without specifying which celltypes are different from each other.
 Keep in mind that the reduced design should be nested within the full design, meaning that all factors and interaction terms in the reduced design should also be present in the full design.
+The coefficients dropped from the full design are tested jointly with edgeR's quasi-likelihood F-test (glmQLFit / glmQLFTest).
+`type: lrt` is accepted as an alias of `type: reduced`, for backwards compatibility.
 
-The output here is similar to the two-group comparison output (though under the `lrt` subfolder), with the difference that there is no group label in the edgeR output.
+The output here is similar to the two-group comparison output (though under the `reduced` subfolder), with the difference that there is no group label in the edgeR output.
 Instead, a rudimentary k-means clustering is ran on the significant peaks (calculating k based on the inertia metrics).
 Note that here `--fdr_cutoff` is relevant, but `--lfc_cutoff` is not, even though fold changes are estimated per dropped factor level and available in the output table too.
-By default, if at least 100 peaks (`--min_sigpeaks`) are scored differential under the LRT test, postprocessing is ran. This number can be controlled with the `--min_sigpeaks` flag.
+By default, if at least 100 peaks (`--min_sigpeaks`) are scored differential under the reduced-model test, postprocessing is ran. This number can be controlled with the `--min_sigpeaks` flag.
 
 
 Timecourse
 """"""""""
 
 A third comparison type is a timecourse analysis. Two different timecourse modes are possible, with both of them based on Gaussian process regression.
-Note that timecourse analyses could also be performed by using the `LRT` comparison type, and dropping the time factor from the reduced design.
+Note that timecourse analyses could also be performed by using the `reduced` comparison type, and dropping the time factor from the reduced design.
 The assumptions made there are however different: if time is encoded as a continuous variable, the effect is presumed to be monotonic with how time is encoded in the design (linear, quadratic, etc.).
 If time is encoded as a categorical variable, then the effect is not presumed to be monotonic, but the inherent ordering is not taking into account.
 To tackle this, the timecourse comparison allows a setup with time being treated as a continuous variable, but without presuming monotonicity.
@@ -189,7 +191,7 @@ Note that here you cannot specify a design, and all covariates in the sampleshee
 Running the above comparison will run a Gaussian process regression per peak, and test whether the result is substantially different from a flat kernel by taking the marginal likelihood ratio between them.
 Since this cannot be directly tested with a 'regular' chi-squared test, a permutation-based approach is used to calculate a p-value, that is afterwards corrected with a Benjamini-Hochberg correction for multiple testing.
 The output is written to the `gp` folder, with the main results being written to a table with the likelihood ratio, p-value and FDR for each peak. Additionally, an array with predicted standardized accessibility scores (y_pred) and one with the actual standardized values (y_std) are also written out.
-A similar table, but now only with significant peaks (by default FDR < 0.01, set with `--permutation_cutoff`) also exists, with the addition that here the peaks are clustered (k-means setup, similar to the one performed in the LRT comparison type).
+A similar table, but now only with significant peaks (by default FDR < 0.01, set with `--permutation_cutoff`) also exists, with the addition that here the peaks are clustered (k-means setup, similar to the one performed in the reduced comparison type).
 A visualization of these clusters, and their individual peak trajectories (standardized) is included in the folder too.
 
 A second timecourse mode can be used when time is not encoded as a continuous variable, but as an ordinal variable. Typical use cases for this mode are differentiation trajectories.
@@ -270,7 +272,7 @@ All the output is written into the `comparison_name` folder inside the `gp` fold
 Post processing
 ---------------
 
-Regardless of what differential analysis is performed, post processing (motif enrichment and footprinting) can be performed on significant peak groups (either the up- and down peaks in a two-group comparison, or the clusters in an LRT or timecourse analysis), given that there are enough peaks to work with (`--min_sigpeaks`).
+Regardless of what differential analysis is performed, post processing (motif enrichment and footprinting) can be performed on significant peak groups (either the up- and down peaks in a two-group comparison, or the clusters in a reduced-model or timecourse analysis), given that there are enough peaks to work with (`--min_sigpeaks`).
 Enabling this mode is done by specifying a `--motifs` file (in *MEME* format) upon runtime. This should contain all of the motifs of interest that you want to test for. Note that by default, motifs are clustered first to avoid redundant hits.
 Note that you cannot specify a motifs file without also providing a samplesheet.
 Motif enrichment is performed with `ame (MEME suite) <https://meme-suite.org/meme/doc/ame.html>`_. In all cases, enrichment of a group is performed against the same group shuffled ('--control --shuffle--' argument in ame).

@@ -33,8 +33,8 @@ checkpoint collate_sigresults:
                 with open(output_folder / f"{groupname}.bed", "w") as f:
                   for peak in _df['peak_id']:
                     f.write('\t'.join(peak.split('|'))+'\n')
-        case "lrt":
-          #f"lrt/{comp}/{comp}_heatmap.done" -> f"lrt/{comp}/{comp}_sig_peaks_kmeans.tsv"
+        case "reduced":
+          #f"reduced/{comp}/{comp}_heatmap.done" -> f"reduced/{comp}/{comp}_sig_peaks_kmeans.tsv"
           _tsv = sigresult.replace("_heatmap.done", "_sig_peaks_kmeans.tsv")
           if Path(_tsv).exists():
             df = pd.read_table(_tsv, sep='\t')

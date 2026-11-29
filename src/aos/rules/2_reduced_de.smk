@@ -5,37 +5,37 @@ import pandas as pd
 from aos.helper import get_elbow
 
 def get_beds(wildcards):
-    ckpt = checkpoints.lrt_bedfiles.get(comparison=wildcards.comparison)
+    ckpt = checkpoints.reduced_bedfiles.get(comparison=wildcards.comparison)
     beddir = ckpt.output.beddir
     return sorted(glob.glob(os.path.join(beddir, "*.bed")))
 
-rule lrt_diffacc:
+rule reduced_diffacc:
   input:
     mat = 'peakset/counts.tsv'
   output:
-    table = 'lrt/{comparison}/{comparison}_lrt_edgeR.tsv',
-    samples = 'lrt/{comparison}/relevant_samples.txt'
+    table = 'reduced/{comparison}/{comparison}_reduced_edgeR.tsv',
+    samples = 'reduced/{comparison}/relevant_samples.txt'
   params:
     samplesheet = config['samplesheet'],
     comparison = lambda wildcards: config['comparison'][wildcards.comparison],
-    outputfolder = lambda wildcards: f"lrt/{wildcards.comparison}",
+    outputfolder = lambda wildcards: f"reduced/{wildcards.comparison}",
     comparison_name = lambda wildcards: wildcards.comparison
-  benchmark: "benchmarks/2_lrt_{comparison}.txt"
+  benchmark: "benchmarks/2_reduced_{comparison}.txt"
   threads: 1
   conda: "envs/seqtools.yml"
   script:
-    "scripts/edger_lrt.R"
+    "scripts/edger_reduced.R"
 
-checkpoint lrt_bedfiles:
+checkpoint reduced_bedfiles:
   input:
-    edger = 'lrt/{comparison}/{comparison}_lrt_edgeR.tsv',
+    edger = 'reduced/{comparison}/{comparison}_reduced_edgeR.tsv',
     matrix = 'peakset/counts.tsv'
   output:
-    beddir = directory("lrt/{comparison}/bed")
+    beddir = directory("reduced/{comparison}/bed")
   params:
     min_sigpeaks = config['cutoffs']['min_sigpeaks'],
     fdr_cutoff = config['cutoffs']['fdr_cutoff']
-  benchmark: "benchmarks/2_lrt-bedfiles_{comparison}.txt"
+  benchmark: "benchmarks/2_reduced-bedfiles_{comparison}.txt"
   run:
     import pandas as pd
     os.makedirs(output.beddir, exist_ok=True)
@@ -44,7 +44,7 @@ checkpoint lrt_bedfiles:
     sig = df[df['FDR'] < params.fdr_cutoff]
     if len(sig) > params.min_sigpeaks:
         # Write out the bed file
-        with open(f"{output.beddir}/{wildcards.comparison}_LRT_sign.bed", "w") as f:
+        with open(f"{output.beddir}/{wildcards.comparison}_reduced_sign.bed", "w") as f:
             for peak in sig["peak_id"]:
                 f.write("\t".join(peak.split("|")) + "\n")
         # Next, run determine k for heatmap
@@ -68,26 +68,26 @@ checkpoint lrt_bedfiles:
                 inertias.append(kmeans.inertia_)
             k_opt = get_elbow(inertias, k_range)
             print(f"Selected K = {k_opt}")
-            with open(f"lrt/{wildcards.comparison}/k_opt.txt", 'w') as f:
+            with open(f"reduced/{wildcards.comparison}/k_opt.txt", 'w') as f:
                 f.write(str(k_opt))
             # Create table with K-labels.
             kmeans = KMeans(n_clusters=k_opt, n_init=50, random_state=1337).fit(counts_scaled)
             sig["k"] = kmeans.labels_
-            sig.to_csv(f"lrt/{wildcards.comparison}/{wildcards.comparison}_sig_peaks_kmeans.tsv", sep='\t', index=False, header=True)
+            sig.to_csv(f"reduced/{wildcards.comparison}/{wildcards.comparison}_sig_peaks_kmeans.tsv", sep='\t', index=False, header=True)
 
 
-rule lrt_plotheatmap:
+rule reduced_plotheatmap:
   input:
     samples = expand('bw/{sample}.scalefac.bw', sample=SAMPLES),
     bedfiles = get_beds,
-    relevant_samples = "lrt/{comparison}/relevant_samples.txt"
+    relevant_samples = "reduced/{comparison}/relevant_samples.txt"
   output:
-    touch("lrt/{comparison}/{comparison}_heatmap.done"),
+    touch("reduced/{comparison}/{comparison}_heatmap.done"),
   params:
-    matrix = lambda wildcards: f"lrt/{wildcards.comparison}/{wildcards.comparison}_mat.npz",
-    heatmap = lambda wildcards: f"lrt/{wildcards.comparison}/{wildcards.comparison}_lrtpeaks.png",
+    matrix = lambda wildcards: f"reduced/{wildcards.comparison}/{wildcards.comparison}_mat.npz",
+    heatmap = lambda wildcards: f"reduced/{wildcards.comparison}/{wildcards.comparison}_reduced_peaks.png",
   conda: "envs/deeptools.yml"
-  benchmark: "benchmarks/2_lrt-heatmap_{comparison}.txt"
+  benchmark: "benchmarks/2_reduced-heatmap_{comparison}.txt"
   threads: 20
   run:
     if input.bedfiles:

@@ -1,15 +1,19 @@
+import os
 import sys
 import time
 import warnings
 from datetime import timedelta
 
 import numpy as np
+import pandas as pd
+from joblib import Parallel, delayed
 from scipy.linalg import cho_solve, solve_triangular
 from scipy.special import softmax
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.gaussian_process import GaussianProcessRegressor
 from sklearn.gaussian_process.kernels import RBF
 from sklearn.gaussian_process.kernels import ConstantKernel as C
+from statsmodels.stats.multitest import multipletests
 
 from aos.gp_custom_kernels import (
     BaselineMask,
@@ -371,3 +375,202 @@ def log_progress(results, total, label, logfile, every=60):
                 )
                 print(_line, file=sys.stderr, flush=True)
                 print(_line, file=log, flush=True)
+
+
+def log_cpm(count_matrix):
+    """log1p CPM, the GP input."""
+    return np.log1p(count_matrix.div(count_matrix.sum(axis=0), axis=1) * 1e6)
+
+
+def _ordinal_subset(samplesheet, comparison):
+    """Samples at the ordinal levels, levels cast to the dtype of the time column."""
+    levels = comparison["order"]
+    _dtype = samplesheet[comparison["time"]].dtype
+    levels_case = [_dtype.type(i) for i in levels]
+    samples = [
+        sam
+        for sam in samplesheet.index
+        if samplesheet.loc[sam, comparison["time"]] in levels_case
+    ]
+    return samplesheet.loc[samples], levels, levels_case
+
+
+def _ordinal_time(samplesheet, comparison, levels):
+    """Ordinal time as 0..n-1, following levels."""
+    time_map = {t: i for i, t in enumerate(levels)}
+    times = samplesheet[comparison["time"]].values.astype(str)
+    times = np.array([time_map[t] for t in times], dtype=float)[:, None]
+    unique_times = np.arange(len(levels), dtype=float)
+    return times, unique_times, unique_times[:, None]
+
+
+def _fit_peaks(fit_fun, norm, params, threads, label, logfile):
+    return list(
+        log_progress(
+            Parallel(n_jobs=threads, return_as="generator")(
+                delayed(fit_fun)(row.values, params) for _, row in norm.iterrows()
+            ),
+            total=norm.shape[0],
+            label=label,
+            logfile=logfile,
+        )
+    )
+
+
+def run_gp(
+    count_matrix,
+    samplesheet,
+    comparison,
+    perms,
+    alpha,
+    gp_timesteps,
+    threads=1,
+    label="GP",
+    logfile=os.devnull,
+):
+    """GP time test per peak. count_matrix: peaks x samples, samplesheet: samples x covariates.
+    Returns results, predictions, prediction std, ordinal distances and the normalised counts."""
+    if comparison["time_type"] == "ordinal":
+        samplesheet, levels, _ = _ordinal_subset(samplesheet, comparison)
+        times, unique_times, time_grid = _ordinal_time(samplesheet, comparison, levels)
+        colnames = levels
+    else:
+        assert comparison["time_type"] == "continuous"
+        times = samplesheet[comparison["time"]].values[:, None]
+        time_grid = np.linspace(times.min(), times.max(), gp_timesteps)[:, None]
+        unique_times = None
+        colnames = time_grid.ravel()
+    norm = log_cpm(count_matrix[list(samplesheet.index)])
+
+    # Other covariates
+    cov_encoded = None
+    if len(samplesheet.columns) > 1:
+        covars = samplesheet.drop(columns=[comparison["time"]])
+        cov_encoded = pd.get_dummies(covars, drop_first=True)
+
+    params = {
+        "time": times,
+        "time_grid": time_grid,
+        "unique_times": unique_times,
+        "cov_encoded": cov_encoded,
+        "perms": perms,
+        "alpha": alpha,
+        "fit_type": comparison["time_type"],
+    }
+    results = _fit_peaks(fit_gp, norm, params, threads, label, logfile)
+    y_preds, y_stds, distances, lr_obs, pvals = zip(*results)
+
+    y_pred = pd.DataFrame(np.vstack(y_preds), index=norm.index, columns=colnames)
+    y_std = pd.DataFrame(np.vstack(y_stds), index=norm.index, columns=colnames)
+    distances = pd.DataFrame(np.vstack(distances), index=norm.index)
+    if not distances.empty:
+        distances.columns = [f"{a}-{b}" for a, b in zip(levels, levels[1:])]
+    results = pd.DataFrame({"lr_obs": lr_obs, "p_value": pvals}, index=norm.index)
+    _, results["FDR"], _, _ = multipletests(results["p_value"], method="fdr_bh")
+    return results, y_pred, y_std, distances, norm
+
+
+def run_gp_interaction(
+    count_matrix,
+    samplesheet,
+    comparison,
+    interaction,
+    perms,
+    alpha,
+    gp_timesteps,
+    threads=1,
+    label="GP interaction",
+    logfile=os.devnull,
+):
+    """GP interaction test per peak. count_matrix: peaks x samples, samplesheet: samples x covariates.
+    Returns results, predictions, prediction std (per interaction level) and ordinal distances."""
+    time_col = comparison["time"]
+    # First timepoint is shared by all interaction levels (e.g. untreated baseline).
+    common_baseline = comparison.get("common_baseline", False)
+    if comparison["time_type"] == "ordinal":
+        samplesheet, levels, levels_case = _ordinal_subset(samplesheet, comparison)
+        n_int = samplesheet[interaction].nunique()
+        keep = [
+            samplesheet.loc[samplesheet[time_col] == lvl, interaction].nunique() == n_int
+            for lvl in levels_case
+        ]
+        # A common baseline doesn't need every level.
+        if common_baseline:
+            keep[0] = True
+        if not all(keep):
+            msg = (
+                f"Interaction {interaction}: dropping timepoints "
+                f"{[lvl for lvl, k in zip(levels, keep) if not k]}, not observed "
+                f"for every {interaction} level."
+            )
+            if not keep[0]:
+                msg += (
+                    f" If {levels[0]} is a baseline shared by all {interaction} levels "
+                    "(e.g. untreated), set 'common_baseline: true' in the comparison."
+                )
+            print(msg)
+            levels = [lvl for lvl, k in zip(levels, keep) if k]
+            levels_case = [lvl for lvl, k in zip(levels_case, keep) if k]
+            samplesheet = samplesheet[samplesheet[time_col].isin(levels_case)]
+        if len(levels) < 2:
+            raise ValueError(
+                f"Interaction {interaction}: fewer than 2 timepoints are observed for "
+                f"every {interaction} level ({levels}); cannot test the interaction."
+            )
+        times, unique_times, time_grid = _ordinal_time(samplesheet, comparison, levels)
+        baseline = 0.0 if common_baseline else None
+        colnames = levels
+    else:
+        assert comparison["time_type"] == "continuous"
+        times = samplesheet[time_col].values[:, None]
+        time_grid = np.linspace(times.min(), times.max(), gp_timesteps)[:, None]
+        unique_times = sorted(samplesheet[time_col].unique())
+        # time_grid starts at times.min(), so predictions there are masked too.
+        baseline = float(times.min()) if common_baseline else None
+        colnames = time_grid.ravel()
+    norm = log_cpm(count_matrix[list(samplesheet.index)])
+
+    # Nuisance covariates, can become constant after dropping timepoints.
+    nuis_encoded = None
+    if len(samplesheet.columns) > 2:
+        covars = samplesheet.drop(columns=[time_col, interaction])
+        nuis_encoded = pd.get_dummies(covars, drop_first=True)
+        if nuis_encoded.shape[1] == 0:
+            nuis_encoded = None
+    int_encoded = pd.get_dummies(samplesheet[interaction], drop_first=True)
+    all_levels = sorted(samplesheet[interaction].unique())
+    ref = [level for level in all_levels if level not in int_encoded.columns]
+    int_labels = ref + list(int_encoded.columns)
+
+    params = {
+        "time": times,
+        "time_grid": time_grid,
+        "unique_times": unique_times,
+        "nuis_encoded": nuis_encoded,
+        "int_encoded": int_encoded,
+        "int_labels": int_labels,
+        "perms": perms,
+        "alpha": alpha,
+        "fit_type": comparison["time_type"],
+        "baseline": baseline,
+    }
+    results = _fit_peaks(fit_gp_interaction, norm, params, threads, label, logfile)
+    y_preds, y_stds, distances, lr_obs, pvals, lr_shape, p_shape = zip(*results)
+
+    midx = pd.MultiIndex.from_arrays(
+        [np.repeat(norm.index, len(int_labels)), np.tile(int_labels, len(norm.index))],
+        names=["gene", "interaction"],
+    )
+    y_pred = pd.DataFrame(np.vstack(y_preds), index=midx, columns=colnames)
+    y_std = pd.DataFrame(np.vstack(y_stds), index=midx, columns=colnames)
+    distances = pd.DataFrame(np.vstack(distances), index=norm.index)
+    if not distances.empty:
+        distances.columns = [f"{a}-{b}" for a, b in zip(levels, levels[1:])]
+    # lr_obs/p_value/FDR: any difference between levels (offset and/or time-varying).
+    # *_shape: time-varying differences only, adjusted stage-wise in gp_postprocess.
+    results = pd.DataFrame(
+        {"lr_obs": lr_obs, "p_value": pvals, "lr_shape": lr_shape, "p_shape": p_shape},
+        index=norm.index,
+    )
+    _, results["FDR"], _, _ = multipletests(results["p_value"], method="fdr_bh")
+    return results, y_pred, y_std, distances

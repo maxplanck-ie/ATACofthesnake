@@ -33,15 +33,16 @@ def define_comparison_output():
               ]
             )
             sigresults.append(f"twogroup/{comp}/{comp}_heatmap.done")
-          case 'lrt':
+          # 'lrt' is an alias of 'reduced'.
+          case 'reduced' | 'lrt':
             outputfiles.extend(
               [
-                f"lrt/{comp}/{comp}_lrt_edgeR.tsv",
-                f"lrt/{comp}/relevant_samples.txt",
-                f"lrt/{comp}/{comp}_heatmap.done"
+                f"reduced/{comp}/{comp}_reduced_edgeR.tsv",
+                f"reduced/{comp}/relevant_samples.txt",
+                f"reduced/{comp}/{comp}_heatmap.done"
               ]
             )
-            sigresults.append(f"lrt/{comp}/{comp}_heatmap.done")
+            sigresults.append(f"reduced/{comp}/{comp}_heatmap.done")
           case 'timecourse':
             outputfiles.extend(
               [
@@ -167,7 +168,7 @@ def get_motif_for_aggplot(wildcards):
 include: "rules/1_peaks.smk"
 include: "rules/1_qc.smk"
 include: "rules/2_twogroup_de.smk"
-include: "rules/2_lrt_de.smk"
+include: "rules/2_reduced_de.smk"
 include: "rules/2_gp_de.smk"
 include: "rules/3_collate_sigresults.smk"
 include: "rules/3_motifs.smk"

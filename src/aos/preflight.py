@@ -171,8 +171,8 @@ class Preflight:
             assert "type" in comp, (
                 f"Comparison {comp} does not have `type` key. Exiting."
             )
-            assert comp["type"] in ["twogroup", "lrt", "timecourse"], (
-                f"Comparison {comp} has invalid type {comp['type']}. Type should be one of 'twogroup', 'lrt' or 'timecourse'. Exiting."
+            assert comp["type"] in ["twogroup", "reduced", "lrt", "timecourse"], (
+                f"Comparison {comp} has invalid type {comp['type']}. Type should be one of 'twogroup', 'reduced' ('lrt') or 'timecourse'. Exiting."
             )
             # Design is valid if present
             if "design" in comp:
@@ -214,9 +214,10 @@ class Preflight:
                                 assert level in samplesheet[factor].unique(), (
                                     f"Comparison {comp} has level {level} for factor {factor} that is not present in samplesheet. Exiting."
                                 )
-            if comp["type"] == "lrt":
+            # 'lrt' is an alias of 'reduced'.
+            if comp["type"] in ["reduced", "lrt"]:
                 assert "reduced" in comp, (
-                    f"Comparison {comp} of type 'lrt' should have a 'reduced' key specifying the reduced model. Exiting."
+                    f"Comparison {comp} of type 'reduced' should have a 'reduced' key specifying the reduced model. Exiting."
                 )
                 assert "~" in comp["reduced"], (
                     f"Comparison {comp} has a reduced design that does not contain '~'. Exiting."

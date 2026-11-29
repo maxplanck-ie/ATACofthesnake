@@ -141,7 +141,7 @@ from aos.preflight import Preflight
     default=1e-3,
     type=float,
     show_default=True,
-    help="The FDR cutoff to determine significance after wald/LRT test (relevant for two-group and LRT modes).",
+    help="The FDR cutoff to determine significance after the quasi-likelihood F-test (relevant for two-group and reduced modes).",
 )
 @click.option(
     "--lfc_cutoff",
@@ -157,7 +157,7 @@ from aos.preflight import Preflight
     default=100,
     type=int,
     show_default=True,
-    help="Minimum number of significant peaks in LRT/GP mode to continue with downstream analysis.",
+    help="Minimum number of significant peaks in reduced/timecourse mode to continue with downstream analysis.",
 )
 @click.option(
     "--gp_timesteps",
