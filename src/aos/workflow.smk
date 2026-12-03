@@ -1,3 +1,5 @@
+import glob
+import os
 import yaml
 import pandas as pd
 from pathlib import Path
@@ -52,25 +54,13 @@ def define_comparison_output():
               ]
             )
             sigresults.append(f"gp/{comp}/{comp}_postprocess.done")
-            if 'interaction' in config['comparison'][comp]:
-              if isinstance(config['comparison'][comp]['interaction'], list):
-                for interaction in config['comparison'][comp]['interaction']:
-                  outputfiles.extend(
-                    [
-                        f"gp/{comp}/inttest_{comp}_{interaction}_gp_results.tsv",
-                        f"gp/{comp}/inttest_{comp}_{interaction}_postprocess.done"
-                    ]
-                  )
-                  sigresults.append(f"gp/{comp}/inttest_{comp}_{interaction}_postprocess.done")
-              elif isinstance(config['comparison'][comp]['interaction'], str):
-                interaction = config['comparison'][comp]['interaction']
-                outputfiles.extend(
-                  [
-                      f"gp/{comp}/inttest_{comp}_{interaction}_gp_results.tsv",
-                      f"gp/{comp}/inttest_{comp}_{interaction}_postprocess.done"
-                  ]
-                )
-                sigresults.append(f"gp/{comp}/inttest_{comp}_{interaction}_postprocess.done")
+            interactions = config['comparison'][comp].get('interaction', [])
+            for interaction in [interactions] if isinstance(interactions, str) else interactions:
+              outputfiles.extend([
+                f"gp/{comp}/inttest_{comp}_{interaction}_gp_results.tsv",
+                f"gp/{comp}/inttest_{comp}_{interaction}_postprocess.done"
+              ])
+              sigresults.append(f"gp/{comp}/inttest_{comp}_{interaction}_postprocess.done")
   return (outputfiles, sigresults)
 
 OUTPUTFILES, SIGRESULTS = define_comparison_output()
@@ -108,16 +98,9 @@ def get_ame_plots(wildcards):
 # Define outputs for footprinting
 FPDIC = {}
 if samplesheet is not None:
-  group_cols = samplesheet.columns.drop("sample").tolist()
-  by = group_cols[0] if len(group_cols) == 1 else group_cols
-  groups = samplesheet.groupby(by).groups
-  for group in groups.keys():
-    # get a groupname by joining the group values with underscores
-    if isinstance(group, str):
-      groupname = group
-    else:
-      groupname = "_".join([str(g) for g in group])
-    FPDIC[groupname] = samplesheet.loc[groups[group], "sample"].tolist()
+  # Groups: unique combinations of all covariates.
+  for group, df in samplesheet.groupby(samplesheet.columns.drop("sample").tolist()):
+    FPDIC["_".join(map(str, group))] = df["sample"].tolist()
 
 def get_all_plotame(wildcards):
   checkpoints.collate_sigresults.get()
@@ -170,6 +153,7 @@ include: "rules/1_qc.smk"
 include: "rules/2_twogroup_de.smk"
 include: "rules/2_reduced_de.smk"
 include: "rules/2_gp_de.smk"
+include: "rules/2_heatmap.smk"
 include: "rules/3_collate_sigresults.smk"
 include: "rules/3_motifs.smk"
 include: "rules/3_tobias.smk"

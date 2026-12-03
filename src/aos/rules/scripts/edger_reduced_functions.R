@@ -1,14 +1,9 @@
 suppressMessages(library("edgeR"))
 
-get_reduced_coef <- function(full, red, ss) {
-    X <- model.matrix(full, data = ss)
-    full_terms <- attr(terms(full), "term.labels")
-    red_terms  <- attr(terms(red), "term.labels")
-    dropped_terms <- setdiff(full_terms, red_terms)
-    assign_vec <- attr(X, "assign")
-    dropped_idx <- match(dropped_terms, full_terms)
-    coef_idx <- which(assign_vec %in% dropped_idx)
-    coef_idx
+# Columns of design for the terms of formula that are not in reduced, terms compared as sets of variables (a:b = b:a).
+dropped_coefs <- function(design, formula, reduced) {
+    term_sets <- function(f) sapply(strsplit(attr(terms(f), "term.labels"), ":"), function(v) paste(sort(v), collapse = ":"))
+    which(attr(design, "assign") %in% which(!term_sets(formula) %in% term_sets(reduced)))
 }
 
 # Quasi-likelihood F-test on the coefficients dropped from formula in reduced.
@@ -16,28 +11,24 @@ get_reduced_coef <- function(full, red, ss) {
 edger_reduced <- function(countmat, samplesheet, formula, reduced, filter = TRUE) {
     formula <- as.formula(formula)
     reduced <- as.formula(reduced)
+    # Samples with missing covariates are left out.
+    samplesheet <- droplevels(samplesheet[complete.cases(samplesheet[, all.vars(formula), drop = FALSE]), , drop = FALSE])
+    countmat <- countmat[, rownames(samplesheet)]
     design <- model.matrix(formula, data = samplesheet)
-    reduced_coefs <- get_reduced_coef(full = formula, red = reduced, ss = samplesheet)
-    print(paste("Tested coefs:", paste(reduced_coefs, collapse = ", ")))
-    print(paste("Tested coef names:", paste(colnames(design)[reduced_coefs], collapse = ", ")))
-
-    # Get relevant samples.
-    mf_full <- model.frame(formula, data = samplesheet, na.action = na.pass)
-    mf_red  <- model.frame(reduced, data = samplesheet, na.action = na.pass)
-    ok <- complete.cases(mf_full) & complete.cases(mf_red)
-    relevantsamples <- rownames(samplesheet)[ok]
-    design <- design[relevantsamples, , drop = FALSE]
-    countmat <- countmat[, relevantsamples]
+    ne <- limma::nonEstimable(design)
+    if (!is.null(ne)) stop(paste("Design not estimable, coefficients without information:", paste(ne, collapse = ", ")))
+    coefs <- dropped_coefs(design, formula, reduced)
+    print(paste("Tested coefficients:", paste(colnames(design)[coefs], collapse = ", ")))
 
     if (filter) {
         keep <- filterByExpr(countmat, design = design, min.count = 5, min.prop = 0.49)
         countmat <- countmat[keep, ]
     }
     y <- DGEList(counts = countmat)
+    y <- calcNormFactors(y, method = "TMM")
     y <- estimateDisp(y, design = design)
     fit <- glmQLFit(y, design = design)
-    res <- glmQLFTest(fit, coef = reduced_coefs)
-    res <- data.frame(topTags(res, n = Inf))
+    res <- data.frame(topTags(glmQLFTest(fit, coef = coefs), n = Inf))
     res$peak_id <- rownames(res)
-    list(table = res, samples = relevantsamples)
+    list(table = res, samples = rownames(samplesheet))
 }

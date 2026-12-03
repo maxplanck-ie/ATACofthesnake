@@ -52,23 +52,6 @@ def sspath(tmp_path):
         }
     )
 
-    noreps = pd.DataFrame(
-        {
-            "sample": [
-                "sample1",
-                "sample2",
-                "sample3",
-                "sample4",
-                "sample5",
-                "sample6",
-                "sample7",
-                "sample8",
-            ],
-            "factor1": ["A", "A", "A", "A", "A", "A", "A", "B"],
-            "factor2": ["X", "Y", "X", "Y", "X", "Y", "X", "Y"],
-        }
-    )
-
     correctcomp = {
         "comp1": {
             "group1": {"factor1": "A"},
@@ -87,7 +70,6 @@ def sspath(tmp_path):
     )
 
     correct.to_csv(sspath / "correct.tsv", sep="\t", index=False)
-    noreps.to_csv(sspath / "noreps.tsv", sep="\t", index=False)
     incorrect.to_csv(sspath / "incorrect.tsv", sep="\t", index=False)
 
     with open(sspath / "correctcomp.yaml", "w") as f:

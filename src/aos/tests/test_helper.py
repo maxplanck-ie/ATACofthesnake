@@ -3,6 +3,7 @@ import os
 import pandas as pd
 
 from aos import helper
+from aos.cluster import elbow
 
 
 class TestPCAColors:
@@ -23,11 +24,11 @@ class TestPCAColors:
         assert result == '--colors "#1f77b4" "#1f77b4" "#ff7f0e" "#ff7f0e"'
 
 
-class TestGetElbow:
+class TestElbow:
     def test_obvious_elbow(self):
         k_range = [1, 2, 3, 4, 5]
         inertias = [100, 10, 9, 8, 7]
-        assert helper.get_elbow(inertias, k_range) == 2
+        assert elbow(k_range, inertias) == 2
 
 
 class TestMergeIdx:

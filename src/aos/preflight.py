@@ -1,12 +1,19 @@
-import copy
 from importlib.metadata import version
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import yaml
-from formulaic import Formula
+from formulaic import Formula, model_matrix
 
+from aos.gp_fitter import _residual_design, _samples
 from aos.logger import setup_logger
+
+
+def _residual_df(X) -> int:
+    """Residual degrees of freedom of a design matrix: samples - estimable coefficients."""
+    X = np.asarray(X, dtype=float)
+    return len(X) - np.linalg.matrix_rank(X)
 
 
 class Preflight:
@@ -75,7 +82,6 @@ class Preflight:
             clickdict["upstreamuro"],
             clickdict["downstreamuro"],
         ]
-        self.pseudocount = clickdict["pseudocount"]
         self.cutoffs = {
             "permutation_cutoff": clickdict["permutation_cutoff"],
             "permutation_iterations": clickdict["permutation_iterations"],
@@ -83,7 +89,6 @@ class Preflight:
             "lfc_cutoff": clickdict["lfc_cutoff"],
             "min_sigpeaks": clickdict["min_sigpeaks"],
             "gp_timesteps": clickdict["gp_timesteps"],
-            "gp_alpha": clickdict["gp_alpha"],
         }
 
         # Run settings
@@ -99,7 +104,7 @@ class Preflight:
         self.logger.info(f"Effective genome size calculated to be {self.ESS}.")
 
         # Parse gtf file
-        self.logger.info("Parsing GTF file and creating TSS file...")
+        self.logger.info("Parsing GTF file...")
         self.parse_gtf()
 
         self.logger.info("Preflight complete. Configuration:")
@@ -152,21 +157,16 @@ class Preflight:
             assert bamfile.exists() or cramfile.exists(), (
                 f"Bamfile or cramfile not found for sample {sample} in samplesheet. Exiting."
             )
-        # All unique factor combinations should have at least two replicates.
-        counts = df.groupby(df.columns.drop("sample").tolist()).size()
-        assert (counts >= 2).all(), (
-            f"Some factor combinations have < 2 replicates:\n{counts[counts < 2]}"
-        )
 
     @staticmethod
     def validate_comparison(comp_path: Path, ss: Path) -> list[str]:
         warnings = []
         samplesheet = pd.read_csv(ss, sep="\t", header=0)
         covariates = samplesheet.columns.drop("sample").tolist()
+        covars = samplesheet[covariates]
         with open(comp_path, "r") as f:
             comps = yaml.safe_load(f)
-        for _ in comps:
-            comp = comps[_]
+        for comp in comps.values():
             # Type is present
             assert "type" in comp, (
                 f"Comparison {comp} does not have `type` key. Exiting."
@@ -194,26 +194,22 @@ class Preflight:
                                     f"Specified design violates principle of marginality for {var}, consider including {factor} in design."
                                 )
             if comp["type"] == "twogroup":
-                _ = copy.deepcopy(comp)
-                _.pop("design", None)
-                _.pop("type", None)
-                assert len(_.keys()) == 2, (
+                groups = {k: v for k, v in comp.items() if k not in ("type", "design")}
+                assert len(groups) == 2, (
                     f"Comparison {comp} of type 'twogroup' should only have two groups specified in the comparison file. Exiting."
                 )
-                for group in _:
-                    for factor in _[group]:
+                for group in groups.values():
+                    assert isinstance(group, dict), (
+                        f"Comparison {comp}: every group should map covariates to level(s). Exiting."
+                    )
+                    for factor, levels in group.items():
                         assert factor in covariates, (
                             f"Comparison {comp} has factor {factor} that is not present in samplesheet. Exiting."
                         )
-                        if isinstance(_[group][factor], (str, int)):
-                            assert _[group][factor] in samplesheet[factor].unique(), (
-                                f"Comparison {comp} has level {_[group][factor]} for factor {factor} that is not present in samplesheet. Exiting."
+                        for level in levels if isinstance(levels, list) else [levels]:
+                            assert level in samplesheet[factor].unique(), (
+                                f"Comparison {comp} has level {level} for factor {factor} that is not present in samplesheet. Exiting."
                             )
-                        else:
-                            for level in _[group][factor]:
-                                assert level in samplesheet[factor].unique(), (
-                                    f"Comparison {comp} has level {level} for factor {factor} that is not present in samplesheet. Exiting."
-                                )
             # 'lrt' is an alias of 'reduced'.
             if comp["type"] in ["reduced", "lrt"]:
                 assert "reduced" in comp, (
@@ -223,11 +219,10 @@ class Preflight:
                     f"Comparison {comp} has a reduced design that does not contain '~'. Exiting."
                 )
                 red_formula = Formula(comp["reduced"])
-                for var in red_formula:  # ty: ignore[not-iterable]
-                    if str(var) != "1":
-                        assert var in covariates, (
-                            f"Comparison {comp} has reduced design variable {var} that is not present in samplesheet. Exiting."
-                        )
+                for var in red_formula.required_variables:
+                    assert var in covariates, (
+                        f"Comparison {comp} has reduced design variable {var} that is not present in samplesheet. Exiting."
+                    )
                 # Check that reduced is in fact, reduced.
                 if "design" in comp:
                     formula = Formula(comp["design"])
@@ -265,21 +260,15 @@ class Preflight:
                         assert str(level) in _time_values, (
                             f"Comparison {comp} has level {level} for time variable {comp['time']} that is not present in samplesheet. Exiting."
                         )
-                if "interaction" in comp:
-                    assert isinstance(comp["interaction"], str) or isinstance(
-                        comp["interaction"], list
-                    ), (
-                        f"Comparison {comp} has an 'interaction' set that is not a string or list but {type(comp['interaction'])}. Exiting."
+                interactions = comp.get("interaction", [])
+                assert isinstance(interactions, (str, list)), (
+                    f"Comparison {comp} has an 'interaction' set that is not a string or list but {type(interactions)}. Exiting."
+                )
+                interactions = [interactions] if isinstance(interactions, str) else interactions
+                for interaction in interactions:
+                    assert interaction in covariates, (
+                        f"Comparison {comp} has interaction variable {interaction} that is not present in samplesheet. Exiting."
                     )
-                    if isinstance(comp["interaction"], str):
-                        assert comp["interaction"] in covariates, (
-                            f"Comparison {comp} has interaction variable {comp['interaction']} that is not present in samplesheet. Exiting."
-                        )
-                    else:
-                        for interaction in comp["interaction"]:
-                            assert interaction in covariates, (
-                                f"Comparison {comp} has interaction variable {interaction} that is not present in samplesheet. Exiting."
-                            )
                 if "common_baseline" in comp:
                     assert isinstance(comp["common_baseline"], bool), (
                         f"Comparison {comp} has a 'common_baseline' that is not true/false but {type(comp['common_baseline'])}. Exiting."
@@ -287,6 +276,18 @@ class Preflight:
                     assert "interaction" in comp, (
                         f"Comparison {comp} sets 'common_baseline' without an 'interaction'. Exiting."
                     )
+                # Replicates per timepoint (per interaction level) for the noise variances, on the samples gp_fitter uses.
+                for interaction in [None, *interactions]:
+                    ss = _samples(covars, comp, interaction)[0]
+                    assert _residual_df(_residual_design(ss, comp["time"], interaction)) > 0, (
+                        f"Comparison {comp} has no replicates per timepoint{f' and {interaction}' if interaction else ''}. Exiting."
+                    )
+            else:
+                # edgeR needs residual degrees of freedom, not replicates for every combination of covariates.
+                formula = comp.get("design", f"~{'+'.join(covariates)}")
+                assert _residual_df(model_matrix(formula, covars)) > 0, (
+                    f"Comparison {comp} has no residual degrees of freedom for design {formula}: more replicates are needed. Exiting."
+                )
         return warnings
 
     def parse_fasta(self):
@@ -323,21 +324,8 @@ class Preflight:
         )
 
         gtf = gtf.sort_values(["chr", "start"], ascending=(True, True))
-        gtf.to_csv(
-            self.outputdir / "genes.sorted.gtf", header=False, index=False, sep="\t"
-        )
-
-        tss = []
-        for _, row in gtf.iterrows():
-            gtfentry = list(row)
-            if gtfentry[6] == "+":
-                tss.append([gtfentry[0], int(gtfentry[3]) - 1, int(gtfentry[3])])
-            elif gtfentry[6] == "-":
-                tss.append([gtfentry[0], int(gtfentry[4]), int(gtfentry[4]) + 1])
-        tss = pd.DataFrame(tss).drop_duplicates()
-        tss.to_csv(self.outputdir / "tss.bed", sep="\t", index=False, header=False)
         self.gtf_sorted = self.outputdir / "genes.sorted.gtf"
-        self.tss = self.outputdir / "tss.bed"
+        gtf.to_csv(self.gtf_sorted, header=False, index=False, sep="\t")
 
     @staticmethod
     def snakemake_arguments(profile: str | None, threads: int) -> list:

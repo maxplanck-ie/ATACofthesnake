@@ -1,188 +1,160 @@
 import numpy as np
 import pandas as pd
-import pytest
-from sklearn.gaussian_process import GaussianProcessRegressor
-from sklearn.gaussian_process.kernels import RBF
-from sklearn.gaussian_process.kernels import ConstantKernel as C
+from scipy.linalg import null_space
 
 from aos import gp_fitter
-from aos.gp_custom_kernels import BaselineMask, OrdinalKernel
 
 # 12 samples: 4 timepoints x 3 replicates.
-TIME = np.repeat([0.0, 1.0, 2.0, 3.0], 3)[:, None]
-UNIQUE_TIMES = np.array([0.0, 1.0, 2.0, 3.0])
-COV = np.tile([0.0, 1.0], 6)[:, None]
-NUIS = np.tile([0.0, 0.0, 1.0], 4)[:, None]
-GROUP2 = np.tile([0.0, 1.0], 6)[:, None]
-GROUP3 = np.tile([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], (4, 1))
-Y = np.random.default_rng(0).normal(size=12)
-ALPHA = 0.1
-PERMS = 50
+TIME = np.repeat([0.0, 1.0, 2.0, 3.0], 3)
+COV = np.tile(["a", "b"], 6)
+GROUP = np.tile(["x", "y", "z"], 4)
+SAMPLES = [f"s{i}" for i in range(12)]
+COUNTS = pd.DataFrame(
+    np.random.default_rng(0).poisson(50, size=(30, 12)),
+    index=[f"peak{i}" for i in range(30)],
+    columns=SAMPLES,
+)
 
 
-def sklearn_lml(kernel, X, y):
-    gp = GaussianProcessRegressor(kernel=kernel, alpha=ALPHA, optimizer=None)
-    return gp.fit(X, y).log_marginal_likelihood()
+def test_scan_matches_direct_lml():
+    F = np.column_stack([np.ones(12), COV == "b"]).astype(float)
+    Q = null_space(F.T)
+    Z = np.random.default_rng(1).normal(size=(5, 12)) @ Q
+    A = (TIME / 3, None, None)
+    grid = gp_fitter._make_grid(Q, None, A)
+    grid.shapes = grid.shapes[:1]
+    m = Q.shape[1]
+    K = Q.T @ gp_fitter._kernel(grid.shapes[0], A, A) @ Q
+    # Without and with a prior on the noise variance.
+    for d0, s0 in ((0.0, np.ones(5)), (4.0, np.full(5, 0.5))):
+        (lml, _, _), = gp_fitter._scan(grid, Z, (d0, s0))
+        direct = []
+        for r in gp_fitter._RATIOS:
+            V = r * K + np.eye(m)
+            quad = np.einsum("ij,jk,ik->i", Z, np.linalg.inv(V), Z)
+            if d0 == 0:
+                fit = -0.5 * m * np.log(quad / m)
+            else:
+                fit = -0.5 * (m + d0) * np.log(1 + quad / (d0 * s0))
+            direct.append(fit - 0.5 * np.linalg.slogdet(V)[1])
+        np.testing.assert_allclose(lml, np.max(direct, axis=0), rtol=1e-8)
 
 
-def old_perm_lr_gp(kernel, X, lml_null):
-    """Reference: the original loop, permuting the time column."""
-    lr = []
-    for p in gp_fitter._permutations(len(X), PERMS):
-        X_perm = np.hstack([X[p, :1], X[:, 1:]])
-        lr.append(2 * (sklearn_lml(kernel, X_perm, Y) - lml_null))
-    return np.array(lr)
+def test_noise_prior():
+    # Equal noise for every peak: strong moderation towards the true variance.
+    Y = np.random.default_rng(2).normal(5, 0.3, size=(2000, 12))
+    X = gp_fitter._residual_design(pd.DataFrame({"time": TIME}), "time")
+    d0, s0 = gp_fitter._noise_prior(Y, X)
+    assert d0 > 20
+    np.testing.assert_allclose(np.median(s0), 0.09, rtol=0.1)
+    assert gp_fitter._noise_prior(Y, X, moderate=False)[0] == 0
+
+    # Batch = replicate: no two samples share all covariates, the noise is still moderated.
+    batch = np.tile(["b0", "b1", "b2"], 4)
+    X = gp_fitter._residual_design(pd.DataFrame({"time": TIME, "batch": batch}), "time")
+    assert X.shape[1] == 6 and gp_fitter._noise_prior(Y, X)[0] > 20
+
+    # Rows without any variance (e.g. no counts) do not change the prior.
+    d0, _ = gp_fitter._noise_prior(Y, X)
+    d0_zero, s0_zero = gp_fitter._noise_prior(np.vstack([Y, np.zeros((50, 12))]), X)
+    np.testing.assert_allclose(d0_zero, d0)
+    assert len(s0_zero) == 2050
 
 
-def old_perm_lr_interaction(kernel_null, kernel_full, X):
-    """Reference: Freedman-Lane loop, permuting the null model's residuals."""
-    gp_null = GaussianProcessRegressor(kernel=kernel_null, alpha=ALPHA, optimizer=None)
-    y_hat = gp_null.fit(X, Y).predict(X)
-    resid = Y - y_hat
-    lr = []
-    for p in gp_fitter._permutations(len(X), PERMS):
-        y_perm = y_hat + resid[p]
-        lml_full = sklearn_lml(kernel_full, X, y_perm)
-        lml_null = sklearn_lml(kernel_null, X, y_perm)
-        lr.append(2 * (lml_full - lml_null))
-    return np.array(lr)
-
-
-def interaction_kernels(fit_type, int_cols, nuis_cols):
-    k_t, k_i, k_n = gp_fitter._make_kernel_triple(
-        fit_type, [0], int_cols, nuis_cols, UNIQUE_TIMES
+def test_freedman_lane_intercept_permutes_y():
+    # With an intercept only, the null fit is the peak mean: permuted residuals = permuted y.
+    Y = COUNTS.to_numpy(dtype=float)
+    fitted = np.repeat(Y.mean(axis=1, keepdims=True), 12, axis=1)
+    Yp, rows = gp_fitter._freedman_lane(
+        Y, fitted, np.eye(12), (0.0, np.ones(len(Y))), 20, np.random.default_rng(0)
     )
-    kernel_null = k_t + k_i if k_n is None else k_t + k_i + k_n
-    kernel_null = C(1.5) * kernel_null
-    k_t2, k_i2, _ = gp_fitter._make_kernel_triple(
-        fit_type, [0], int_cols, nuis_cols, UNIQUE_TIMES
-    )
-    kernel_full = kernel_null + C(0.5) * (k_t2 * k_i2)
-    return kernel_null, kernel_full
+    np.testing.assert_array_equal(np.sort(Yp, axis=1), np.sort(Y[rows], axis=1))
 
 
-def test_perm_gp_continuous():
-    kernel = C(2.0) * RBF([1.5])
-    new = gp_fitter._perm_lr_gp(kernel, TIME, Y, ALPHA, -10.0, PERMS)
-    old = old_perm_lr_gp(kernel, TIME, -10.0)
-    np.testing.assert_allclose(new, old, rtol=1e-7, atol=1e-8)
+def test_run_gp():
+    samplesheet = pd.DataFrame({"time": TIME, "cov": COV}, index=SAMPLES)
+    for comparison in (
+        {"time": "time", "time_type": "continuous"},
+        {"time": "time", "time_type": "ordinal", "order": ["0.0", "1.0", "2.0", "3.0"]},
+    ):
+        results, y_pred, y_std, distances, _ = gp_fitter.run_gp(
+            COUNTS, samplesheet, comparison, perms=50, gp_timesteps=5
+        )
+        assert (results["lr_obs"] >= 0).all()
+        assert results["p_value"].between(0, 1, inclusive="right").all()
+        assert y_pred.shape == y_std.shape == (30, 5 if comparison["time_type"] == "continuous" else 4)
+        assert distances.shape[1] == (3 if comparison["time_type"] == "ordinal" else 0)
+
+    np.testing.assert_allclose(distances.sum(axis=1), 1)
+    results = gp_fitter.run_gp(COUNTS, samplesheet, comparison, perms=0, gp_timesteps=5)[0]
+    assert (results["p_value"] == 1).all()
 
 
-def test_perm_gp_continuous_covariates():
-    X = np.hstack([TIME, COV])
-    kernel = C(2.0) * RBF([1.5, 0.7])
-    new = gp_fitter._perm_lr_gp(kernel, X, Y, ALPHA, -10.0, PERMS)
-    old = old_perm_lr_gp(kernel, X, -10.0)
-    np.testing.assert_allclose(new, old, rtol=1e-7, atol=1e-8)
+def test_distances():
+    # A jump between the first two levels: the first gap is the largest.
+    # A peak without any time signal keeps equal spacing.
+    samplesheet = pd.DataFrame({"time": TIME}, index=SAMPLES)
+    comparison = {"time": "time", "time_type": "ordinal", "order": ["0.0", "1.0", "2.0", "3.0"]}
+    counts = COUNTS.copy()
+    counts.iloc[0] = np.random.default_rng(3).poisson(np.where(TIME == 0, 20, 200))
+    counts.iloc[1] = 50
+
+    def distances(**kwargs):
+        return gp_fitter.run_gp(
+            counts, samplesheet, comparison, perms=10, gp_timesteps=5,
+            size_factors=pd.Series(1.0, index=SAMPLES), **kwargs,
+        )[3]
+
+    flat = distances(spacing_alpha=1)
+    assert flat.iloc[0].idxmax() == "0.0-1.0"
+    np.testing.assert_allclose(flat.iloc[1], 1 / 3)
+    # Same fit in parallel.
+    np.testing.assert_allclose(distances(spacing_alpha=1, threads=2), flat)
+    # A strong prior pulls the spacing towards equal.
+    shrunk = distances(spacing_alpha=50)
+    assert 1 / 3 < shrunk.iloc[0, 0] < flat.iloc[0, 0]
 
 
-def test_perm_gp_ordinal():
-    kernel = OrdinalKernel(C(2.0) * RBF([1.5]), UNIQUE_TIMES, [0.3, -0.2, 0.1])
-    new = gp_fitter._perm_lr_gp(kernel, TIME, Y, ALPHA, -10.0, PERMS)
-    old = old_perm_lr_gp(kernel, TIME, -10.0)
-    np.testing.assert_allclose(new, old, rtol=1e-7, atol=1e-8)
+def test_ordinal_order_types():
+    # Order as numbers or strings, time column as integers or floats.
+    for time, order in ((TIME.astype(int), [0, 1, 2, 3]), (TIME, ["0", "1", "2", "3"])):
+        samplesheet = pd.DataFrame({"time": time}, index=SAMPLES)
+        comparison = {"time": "time", "time_type": "ordinal", "order": order}
+        results = gp_fitter.run_gp(COUNTS, samplesheet, comparison, perms=10, gp_timesteps=5)[0]
+        assert len(results) == 30
 
 
-def test_perm_gp_ordinal_covariates():
-    X = np.hstack([TIME, COV])
-    kernel = OrdinalKernel(C(2.0) * RBF([1.5, 0.7]), UNIQUE_TIMES, [0.3, -0.2, 0.1])
-    new = gp_fitter._perm_lr_gp(kernel, X, Y, ALPHA, -10.0, PERMS)
-    old = old_perm_lr_gp(kernel, X, -10.0)
-    np.testing.assert_allclose(new, old, rtol=1e-7, atol=1e-8)
+def test_run_gp_interaction_common_baseline():
+    # Baseline (time 0) labelled with one level, or with its own label.
+    ordinal = {"time": "time", "time_type": "ordinal", "order": ["0.0", "1.0", "2.0", "3.0"]}
+    continuous = {"time": "time", "time_type": "continuous"}
+    for label, comparison in (("x", continuous), ("untreated", continuous), ("untreated", ordinal)):
+        group = GROUP.astype(object)
+        group[:3] = label
+        samplesheet = pd.DataFrame({"time": TIME, "group": group}, index=SAMPLES)
+        comparison = {**comparison, "interaction": "group", "common_baseline": True}
+        results, y_pred, y_std, _ = gp_fitter.run_gp_interaction(
+            COUNTS, samplesheet, comparison, "group", perms=50, gp_timesteps=5
+        )
+        assert (results[["lr_obs", "lr_shape"]] >= 0).all().all()
+        assert results[["p_value", "p_shape"]].stack().between(0, 1, inclusive="right").all()
+        assert set(y_pred.index.get_level_values("interaction")) == {"x", "y", "z"}
+        # All levels share the baseline.
+        first = y_pred.loc["peak0"].iloc[:, 0]
+        np.testing.assert_allclose(first, first.iloc[0])
+        np.testing.assert_allclose(y_std.loc["peak0"].iloc[:, 0], y_std.loc["peak0"].iloc[0, 0])
 
 
-def test_perm_interaction_continuous_nuisance():
-    X = np.hstack([TIME, GROUP2, NUIS])
-    kernel_null, kernel_full = interaction_kernels("continuous", [1], [2])
-    new = gp_fitter._perm_lr_gp_interaction(
-        kernel_null, kernel_full, X, Y, ALPHA, PERMS
-    )
-    old = old_perm_lr_interaction(kernel_null, kernel_full, X)
-    np.testing.assert_allclose(new, old, rtol=1e-7, atol=1e-8)
-
-
-def test_perm_interaction_ordinal_three_levels():
-    X = np.hstack([TIME, GROUP3])
-    kernel_null, kernel_full = interaction_kernels("ordinal", [1, 2], None)
-    new = gp_fitter._perm_lr_gp_interaction(
-        kernel_null, kernel_full, X, Y, ALPHA, PERMS
-    )
-    old = old_perm_lr_interaction(kernel_null, kernel_full, X)
-    np.testing.assert_allclose(new, old, rtol=1e-7, atol=1e-8)
-
-
-def test_non_separable_kernel_raises():
-    X = np.hstack([TIME, COV])
-    kernel = RBF([1.0, 0.5]) + RBF([0.3, 2.0])
-    with pytest.raises(ValueError):
-        gp_fitter._perm_lr_gp(kernel, X, Y, ALPHA, -10.0, PERMS)
-
-
-def test_fit_gp_pvalue():
-    paramdic = {
-        "cov_encoded": pd.DataFrame({"cov": COV.ravel()}),
-        "perms": 20,
-        "time": TIME,
-        "time_grid": UNIQUE_TIMES[:, None],
-        "unique_times": UNIQUE_TIMES,
-        "fit_type": "ordinal",
-        "alpha": ALPHA,
-    }
-    p_value = gp_fitter.fit_gp(Y, paramdic)[-1]
-    assert 0 < p_value <= 1
-    paramdic["perms"] = 0
-    assert gp_fitter.fit_gp(Y, paramdic)[-1] == 1
-
-
-def test_fit_gp_interaction_pvalue():
-    paramdic = {
-        "time": TIME,
-        "int_encoded": pd.DataFrame({"group": GROUP2.ravel()}),
-        "nuis_encoded": None,
-        "perms": 20,
-        "alpha": ALPHA,
-        "time_grid": UNIQUE_TIMES[:, None],
-        "fit_type": "continuous",
-        "unique_times": UNIQUE_TIMES,
-    }
-    _, _, _, lr_obs, p_value, lr_shape, p_shape = gp_fitter.fit_gp_interaction(
-        Y, paramdic
-    )
-    assert lr_obs >= 0 and lr_shape >= 0
-    assert 0 < p_value <= 1 and 0 < p_shape <= 1
-    paramdic["perms"] = 0
-    _, _, _, _, p_value, _, p_shape = gp_fitter.fit_gp_interaction(Y, paramdic)
-    assert p_value == 1 and p_shape == 1
-
-
-def test_baseline_mask():
-    mask = BaselineMask(0.0)
-    X = np.hstack([TIME, GROUP2])
-    s = (TIME.ravel() != 0.0).astype(float)
-    np.testing.assert_array_equal(mask(X), np.outer(s, s))
-    np.testing.assert_array_equal(mask(X, X[:4]), np.outer(s, s[:4]))
-    np.testing.assert_array_equal(mask.diag(X), s)
-
-
-def test_fit_gp_interaction_common_baseline():
-    # Baseline (time 0) only observed for the reference level.
-    group = GROUP2.copy()
-    group[:3] = 0.0
-    paramdic = {
-        "time": TIME,
-        "int_encoded": pd.DataFrame({"group": group.ravel()}),
-        "nuis_encoded": None,
-        "perms": 20,
-        "alpha": ALPHA,
-        "time_grid": UNIQUE_TIMES[:, None],
-        "fit_type": "ordinal",
-        "unique_times": UNIQUE_TIMES,
-        "baseline": 0.0,
-    }
-    y_pred, y_std, _, _, p_value, _, p_shape = gp_fitter.fit_gp_interaction(
-        Y, paramdic
-    )
-    # Both levels share the baseline.
-    np.testing.assert_allclose(y_pred[0, 0], y_pred[1, 0])
-    np.testing.assert_allclose(y_std[0, 0], y_std[1, 0])
-    assert 0 < p_value <= 1 and 0 < p_shape <= 1
+def test_shape_test_ignores_offset():
+    # A constant offset between levels is found by the main test, but is no time-varying difference.
+    group = np.tile(["x", "y"], 6)
+    samplesheet = pd.DataFrame({"time": TIME, "group": group}, index=SAMPLES)
+    counts = COUNTS.copy()
+    counts.iloc[0] = np.where(group == "y", 400, 50)
+    comparison = {"time": "time", "time_type": "continuous"}
+    results = gp_fitter.run_gp_interaction(
+        counts, samplesheet, comparison, "group", perms=50, gp_timesteps=5,
+        size_factors=pd.Series(1.0, index=SAMPLES),
+    )[0]
+    assert results.loc["peak0", "lr_obs"] > 0
+    assert results.loc["peak0", "lr_shape"] == 0

@@ -33,8 +33,6 @@ rule ame:
   conda: "envs/meme.yml"
   benchmark: "benchmarks/3_ame_{motif_comp}_{motif_sample}.txt"
   run:
-    from pathlib import Path
-    fnapath = Path(input.fna)
     bg_arg = "--control --shuffle--"
     shell(f'''
       ame --oc motifs/{wildcards.motif_comp}/{wildcards.motif_sample}_ame {bg_arg} {input.fna} {input.motifs}

@@ -21,7 +21,7 @@ from aos.preflight import Preflight
     "--gtf",
     type=click.Path(exists=True),
     required=True,
-    help="Specify a gtf file containing gene annotation. Will be used to extract TSS.",
+    help="Specify a gtf file containing gene annotation, used for peak annotation.",
 )
 @click.option(
     "-r",
@@ -106,14 +106,6 @@ from aos.preflight import Preflight
     help="the feature in the GTF file (column 3) to use for peak annotation.",
 )
 @click.option(
-    "--pseudocount",
-    required=False,
-    default=8,
-    type=click.IntRange(min=0),
-    show_default=True,
-    help="Pseudocount to add to the count matrix prior to differential calling. Only relevant in two-group mode.",
-)
-@click.option(
     "--peakset",
     required=False,
     type=click.Path(exists=True),
@@ -125,15 +117,15 @@ from aos.preflight import Preflight
     default=1e-2,
     type=float,
     show_default=True,
-    help="A p-value cutoff to determine significance after permutation testing (relevant for timecourse mode).",
+    help="The FDR cutoff (on the Benjamini-Hochberg corrected permutation p-values) to determine significance (relevant for timecourse mode).",
 )
 @click.option(
     "--permutation_iterations",
     required=False,
-    default=1000,
+    default=100000,
     type=int,
     show_default=True,
-    help="Number of permutations to perform for significance testing (relevant for timecourse mode).",
+    help="Number of permuted peaks in the null distribution, pooled across peaks (relevant for timecourse mode). The smallest attainable p-value is 1 / (iterations + 1).",
 )
 @click.option(
     "--fdr_cutoff",
@@ -157,7 +149,7 @@ from aos.preflight import Preflight
     default=100,
     type=int,
     show_default=True,
-    help="Minimum number of significant peaks in reduced/timecourse mode to continue with downstream analysis.",
+    help="Minimum number of significant peaks to continue with downstream analysis (clustering, heatmaps, motifs).",
 )
 @click.option(
     "--gp_timesteps",
@@ -165,15 +157,7 @@ from aos.preflight import Preflight
     default=10,
     type=int,
     show_default=True,
-    help="Number of timesteps to use for gaussian process regression.",
-)
-@click.option(
-    "--gp_alpha",
-    required=False,
-    default=1e-1,
-    type=float,
-    show_default=True,
-    help="the variance for the additional noise term in the time-course mode. Higher values result in more smoothing (flatter curves). Lower values result in less smoothing (more jagged fits).",
+    help="Number of timepoints at which the fitted curves are predicted (continuous timecourse only, ordinal time is predicted at its levels).",
 )
 @click.option(
     "--unlock",

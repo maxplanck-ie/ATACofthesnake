@@ -1,4 +1,6 @@
+import gzip
 import hashlib
+import shutil
 from pathlib import Path
 from aos.logger import setup_logger
 import requests
@@ -6,6 +8,38 @@ import click
 from importlib.metadata import version
 
 ENCODE_URL = 'https://www.encodeproject.org'
+# mm10 references of the ENCODE ATAC-seq pipeline the BAMs were made with: (url, md5 of the .gz).
+ENCODE_REFERENCE = {
+    'encode_genome.fa.gz': (
+        f'{ENCODE_URL}/files/mm10_no_alt_analysis_set_ENCODE/@@download/mm10_no_alt_analysis_set_ENCODE.fasta.gz',
+        'c3eba224e059be03bdf1de2f30c1a969',
+    ),
+    'encode_genes.gtf.gz': (
+        f'{ENCODE_URL}/files/gencode.vM21.primary_assembly.annotation_UCSC_names/@@download/gencode.vM21.primary_assembly.annotation_UCSC_names.gtf.gz',
+        'f33917459610ce3c29066a1619bd2160',
+    ),
+    'encode_rar.bed.gz': (
+        f'{ENCODE_URL}/files/ENCFF547MET/@@download/ENCFF547MET.bed.gz',
+        '5d19eeb4197ae10540252c61399f3131',
+    ),
+}
+# The ENCODE blacklist has no chrM, AOS expects the mitochondrial genome in the rar file.
+MM10_CHRM = 'chrM\t0\t16299\n'
+# Embryonic day per stage, birth (P0) taken as E19.5.
+ENCODE_DAYS = {'E11.5': 11.5, 'E12.5': 12.5, 'E13.5': 13.5, 'E14.5': 14.5, 'E15.5': 15.5, 'E16.5': 16.5, 'P0': 19.5}
+ENCODE_COMPARISON = """day_continuous:
+  type: timecourse
+  time: 'day'
+  time_type: 'continuous'
+  interaction: 'tissue'
+
+day_ordinal:
+  type: timecourse
+  time: 'day'
+  time_type: 'ordinal'
+  order:
+""" + "".join(f"    - '{day}'\n" for day in ENCODE_DAYS.values()) + """  interaction: 'tissue'
+"""
 
 
 def _md5(path):
@@ -121,16 +155,16 @@ class AOSExample:
             },
             # encode: (experiment, file accession, md5) of the filtered BAMs (default analysis, mm10).
             'encode': {
-                "embryonic-facial-prominence_E11.5_rep1.bam": ("ENCSR150RMQ", "ENCFF248ZNN", "d0d4062def9caa82dbab3e05cf5c687f"),
-                "embryonic-facial-prominence_E11.5_rep2.bam": ("ENCSR150RMQ", "ENCFF346BEW", "c0fec5d91813b5037d1e056304780612"),
-                "embryonic-facial-prominence_E12.5_rep1.bam": ("ENCSR031HDN", "ENCFF984ZYD", "8a0aa45437cc72c73544092b07f3b8ca"),
-                "embryonic-facial-prominence_E12.5_rep2.bam": ("ENCSR031HDN", "ENCFF228HHT", "31fa062b7029273fc221d70a051747bd"),
-                "embryonic-facial-prominence_E13.5_rep1.bam": ("ENCSR358MOW", "ENCFF821VMV", "8b48fb01e8d3526372df25e9b25d8a1b"),
-                "embryonic-facial-prominence_E13.5_rep2.bam": ("ENCSR358MOW", "ENCFF290VCT", "34e5dd875cd26dd6f08984aa0692da1c"),
-                "embryonic-facial-prominence_E14.5_rep1.bam": ("ENCSR876SYO", "ENCFF321XSE", "b7027a7349fda99d0ecd375e4edc5fdd"),
-                "embryonic-facial-prominence_E14.5_rep2.bam": ("ENCSR876SYO", "ENCFF072SUR", "ac8d1bbd20e2ac6c93958e44ea043d09"),
-                "embryonic-facial-prominence_E15.5_rep1.bam": ("ENCSR261ICG", "ENCFF193XCQ", "a51fc519ecefb0fc92f0032b18e0359d"),
-                "embryonic-facial-prominence_E15.5_rep2.bam": ("ENCSR261ICG", "ENCFF180TCT", "1117d97b7e34a049f3d3e618cc805af1"),
+                "embryonicfacialprominence_E11.5_rep1.bam": ("ENCSR150RMQ", "ENCFF248ZNN", "d0d4062def9caa82dbab3e05cf5c687f"),
+                "embryonicfacialprominence_E11.5_rep2.bam": ("ENCSR150RMQ", "ENCFF346BEW", "c0fec5d91813b5037d1e056304780612"),
+                "embryonicfacialprominence_E12.5_rep1.bam": ("ENCSR031HDN", "ENCFF984ZYD", "8a0aa45437cc72c73544092b07f3b8ca"),
+                "embryonicfacialprominence_E12.5_rep2.bam": ("ENCSR031HDN", "ENCFF228HHT", "31fa062b7029273fc221d70a051747bd"),
+                "embryonicfacialprominence_E13.5_rep1.bam": ("ENCSR358MOW", "ENCFF821VMV", "8b48fb01e8d3526372df25e9b25d8a1b"),
+                "embryonicfacialprominence_E13.5_rep2.bam": ("ENCSR358MOW", "ENCFF290VCT", "34e5dd875cd26dd6f08984aa0692da1c"),
+                "embryonicfacialprominence_E14.5_rep1.bam": ("ENCSR876SYO", "ENCFF321XSE", "b7027a7349fda99d0ecd375e4edc5fdd"),
+                "embryonicfacialprominence_E14.5_rep2.bam": ("ENCSR876SYO", "ENCFF072SUR", "ac8d1bbd20e2ac6c93958e44ea043d09"),
+                "embryonicfacialprominence_E15.5_rep1.bam": ("ENCSR261ICG", "ENCFF193XCQ", "a51fc519ecefb0fc92f0032b18e0359d"),
+                "embryonicfacialprominence_E15.5_rep2.bam": ("ENCSR261ICG", "ENCFF180TCT", "1117d97b7e34a049f3d3e618cc805af1"),
                 "forebrain_E11.5_rep1.bam": ("ENCSR273UFV", "ENCFF317LET", "be5ad03ed8884da041bd8f0147f94296"),
                 "forebrain_E11.5_rep2.bam": ("ENCSR273UFV", "ENCFF765GMR", "41056f3edc345e4ff4f3e59cc8ebadee"),
                 "forebrain_E12.5_rep1.bam": ("ENCSR559FAJ", "ENCFF688HAO", "d7fd2351ff8959b4ed623d78a3d4e4b5"),
@@ -235,16 +269,16 @@ class AOSExample:
                 "midbrain_E16.5_rep2.bam": ("ENCSR096JCC", "ENCFF355SAB", "ca646ce773aab0608faa855e28203db9"),
                 "midbrain_P0_rep1.bam": ("ENCSR211OCS", "ENCFF174QXY", "c7404948a45cba361205b363571a51d7"),
                 "midbrain_P0_rep2.bam": ("ENCSR211OCS", "ENCFF341HVN", "7e481310233179f316d387833dd28f5c"),
-                "neural-tube_E11.5_rep1.bam": ("ENCSR282YTE", "ENCFF267GKR", "defc81b385988d450cec7581c306e371"),
-                "neural-tube_E11.5_rep2.bam": ("ENCSR282YTE", "ENCFF742RLX", "47ccc631afb0ec3b60c2b799f6655ab7"),
-                "neural-tube_E12.5_rep1.bam": ("ENCSR690VOH", "ENCFF075FXH", "a10d2ceac2e25d37525e368d3ea651fb"),
-                "neural-tube_E12.5_rep2.bam": ("ENCSR690VOH", "ENCFF806QOB", "22836c68ce83231b53553c0df6c0b9cf"),
-                "neural-tube_E13.5_rep1.bam": ("ENCSR217NOA", "ENCFF220YHR", "4e5f634da498d5709786899facb38431"),
-                "neural-tube_E13.5_rep2.bam": ("ENCSR217NOA", "ENCFF543CWF", "46cc47b8808f061b68f09fc42907ba98"),
-                "neural-tube_E14.5_rep1.bam": ("ENCSR700QBR", "ENCFF519OFH", "8ebf9c21c4a06ab93c0cc714855c778c"),
-                "neural-tube_E14.5_rep2.bam": ("ENCSR700QBR", "ENCFF890LAA", "a40ed747bf539de5975c433f02c90418"),
-                "neural-tube_E15.5_rep1.bam": ("ENCSR983JWA", "ENCFF704IQC", "3ccfe53d2ce64d7f85d75cf6a9b590ee"),
-                "neural-tube_E15.5_rep2.bam": ("ENCSR983JWA", "ENCFF518WSC", "07f0e719f33a251a481a9f92078050b4"),
+                "neuraltube_E11.5_rep1.bam": ("ENCSR282YTE", "ENCFF267GKR", "defc81b385988d450cec7581c306e371"),
+                "neuraltube_E11.5_rep2.bam": ("ENCSR282YTE", "ENCFF742RLX", "47ccc631afb0ec3b60c2b799f6655ab7"),
+                "neuraltube_E12.5_rep1.bam": ("ENCSR690VOH", "ENCFF075FXH", "a10d2ceac2e25d37525e368d3ea651fb"),
+                "neuraltube_E12.5_rep2.bam": ("ENCSR690VOH", "ENCFF806QOB", "22836c68ce83231b53553c0df6c0b9cf"),
+                "neuraltube_E13.5_rep1.bam": ("ENCSR217NOA", "ENCFF220YHR", "4e5f634da498d5709786899facb38431"),
+                "neuraltube_E13.5_rep2.bam": ("ENCSR217NOA", "ENCFF543CWF", "46cc47b8808f061b68f09fc42907ba98"),
+                "neuraltube_E14.5_rep1.bam": ("ENCSR700QBR", "ENCFF519OFH", "8ebf9c21c4a06ab93c0cc714855c778c"),
+                "neuraltube_E14.5_rep2.bam": ("ENCSR700QBR", "ENCFF890LAA", "a40ed747bf539de5975c433f02c90418"),
+                "neuraltube_E15.5_rep1.bam": ("ENCSR983JWA", "ENCFF704IQC", "3ccfe53d2ce64d7f85d75cf6a9b590ee"),
+                "neuraltube_E15.5_rep2.bam": ("ENCSR983JWA", "ENCFF518WSC", "07f0e719f33a251a481a9f92078050b4"),
                 "stomach_E14.5_rep1.bam": ("ENCSR618HDK", "ENCFF432UIG", "0517749fe6def4fd74fc890641e3f853"),
                 "stomach_E14.5_rep2.bam": ("ENCSR618HDK", "ENCFF135HAX", "373877c3ef04e4df14ee37ec306d4031"),
                 "stomach_E15.5_rep1.bam": ("ENCSR486XAS", "ENCFF689VXG", "91cb71637d6fa4b11cc0e97c16b552cb"),
@@ -285,6 +319,7 @@ class AOSExample:
                     md5, url = entry, self.base_url + fname
                 wanted.append((dataset, fname, md5, url))
         if 'encode' in datasets:
+            wanted = [('encode', fname, md5, url) for fname, (url, md5) in ENCODE_REFERENCE.items()] + wanted
             self.write_encode_tables()
 
         verified = 0
@@ -310,21 +345,44 @@ class AOSExample:
                 raise ValueError(f"MD5 checksum does not match for {fname}, something went wrong during download.")
             self.logger.info(f"MD5 checksum matches for {fname}.")
             verified += 1
+        if 'encode' in datasets:
+            self.prepare_encode_reference()
         self.logger.info(f"All files downloaded and verified successfully under {self.output}")
 
 
     def write_encode_tables(self):
         '''
-        Samplesheet and accessions for the ENCODE dataset.
+        Samplesheet, comparison and accessions for the ENCODE dataset.
         '''
         encode = self.wanted_files['encode']
         with open(self.output / 'encode' / 'encode_samplesheet.tsv', 'w') as f:
-            f.write("sample\ttissue\tstage\n")
+            f.write("sample\ttissue\tday\n")
             for fname in encode:
                 sample = fname.removesuffix('.bam')
                 tissue, stage, _ = sample.split('_')
-                f.write(f"{sample}\t{tissue}\t{stage}\n")
+                f.write(f"{sample}\t{tissue}\t{ENCODE_DAYS[stage]}\n")
+        (self.output / 'encode' / 'encode_comparison.yaml').write_text(ENCODE_COMPARISON)
         with open(self.output / 'encode' / 'encode_accessions.txt', 'w') as f:
             f.write("sample\texperiment\tfile\n")
             for fname, (experiment, acc, _) in encode.items():
                 f.write(f"{fname.removesuffix('.bam')}\t{experiment}\t{acc}\n")
+
+
+    def prepare_encode_reference(self):
+        '''
+        Decompress the ENCODE references and add chrM to the rar file.
+        '''
+        for fname in ENCODE_REFERENCE:
+            gz = self.output / 'encode' / fname
+            out = gz.with_suffix('')
+            if out.exists():
+                continue
+            self.logger.info(f"Decompressing {fname}.")
+            part = out.with_name(out.name + '.part')
+            if out.name == 'encode_rar.bed':
+                with gzip.open(gz, 'rt') as fin, open(part, 'w') as fout:
+                    fout.write(fin.read().rstrip('\n') + '\n' + MM10_CHRM)
+            else:
+                with gzip.open(gz, 'rb') as fin, open(part, 'wb') as fout:
+                    shutil.copyfileobj(fin, fout)
+            part.rename(out)

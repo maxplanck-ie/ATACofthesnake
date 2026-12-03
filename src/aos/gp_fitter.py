@@ -1,420 +1,355 @@
+import functools
 import os
 import sys
 import time
-import warnings
+from dataclasses import dataclass
 from datetime import timedelta
 
 import numpy as np
 import pandas as pd
-from joblib import Parallel, delayed
-from scipy.linalg import cho_solve, solve_triangular
-from scipy.special import softmax
-from sklearn.exceptions import ConvergenceWarning
-from sklearn.gaussian_process import GaussianProcessRegressor
-from sklearn.gaussian_process.kernels import RBF
-from sklearn.gaussian_process.kernels import ConstantKernel as C
+from joblib import Parallel, delayed, parallel_config
+from scipy.linalg import null_space
+from scipy.optimize import minimize
+from scipy.special import digamma, polygamma, softmax
 from statsmodels.stats.multitest import multipletests
+from threadpoolctl import threadpool_limits
 
-from aos.gp_custom_kernels import (
-    BaselineMask,
-    OrdinalKernel,
-    SlicedOrdinalKernel,
-    SlicedRBF,
-)
-
-_PERMUTATION_SEED = 1337
-_PERM_CHUNK = 250
-_INT_LR_TOL = 1e-3
+_SEED = 1337
+_LENGTHSCALES = np.logspace(np.log10(0.05), np.log10(2.0), 8)  # time on [0, 1]
+_RATIOS = np.concatenate([[0.0], np.logspace(-2, 3, 21)])  # signal-to-noise, 0 = no GP
+_WEIGHTS = (0.0, 0.3, 1.0, 3.0)  # group terms relative to the time curve
+_D0_MAX = 1e6  # prior degrees of freedom, "infinite" = noise fixed at the trend
+_EPS = 1e-12
+_LR_TOL = 1e-8
 
 
-def _permutations(n, perms):
-    rng = np.random.default_rng(_PERMUTATION_SEED)
-    return np.array(
-        [rng.permutation(n) for _ in range(perms)], dtype=np.intp
-    ).reshape(perms, n)
+@dataclass
+class _Grid:
+    Q: np.ndarray  # orthonormal basis orthogonal to the fixed effects
+    shapes: list  # (lengthscale, spacing, a, b)
+    A: tuple  # (time, group, mask) per sample
 
 
-def _lml_stack(K, y, alpha):
-    """sklearn's GPR log marginal likelihood for a stack of kernel matrices."""
-    n = K.shape[-1]
-    K[..., np.arange(n), np.arange(n)] += alpha
-    L = np.linalg.cholesky(K)
-    z = np.linalg.solve(L, y[:, None])[..., 0]
-    return (
-        -0.5 * np.sum(z**2, axis=-1)
-        - np.sum(np.log(np.diagonal(L, axis1=-2, axis2=-1)), axis=-1)
-        - 0.5 * n * np.log(2 * np.pi)
-    )
+def _logger(label, logfile):
+    start = time.monotonic()
+
+    def log(msg):
+        elapsed = timedelta(seconds=round(time.monotonic() - start))
+        line = f"{label}: {msg} (elapsed {elapsed})"
+        print(line, file=sys.stderr, flush=True)
+        with open(logfile, "a") as f:
+            print(line, file=f)
+
+    return log
 
 
-def _chol_noise(K, alpha):
-    """Cholesky factor of K + alpha * I."""
-    K = K.copy()
-    K[np.diag_indices_from(K)] += alpha
-    return np.linalg.cholesky(K)
+def _make_grid(Q, spacing, A, a_weights=(0.0,), b_weights=(0.0,)):
+    shapes = [(ls, spacing, a, b) for ls in _LENGTHSCALES for a in a_weights for b in b_weights]
+    return _Grid(Q, shapes, A)
 
 
-def _lml_rows(L, Y):
-    """sklearn's GPR log marginal likelihood per row of Y, for L = chol(K + alpha I)."""
-    z = solve_triangular(L, Y.T, lower=True)
-    return (
-        -0.5 * np.sum(z**2, axis=0)
-        - np.sum(np.log(np.diag(L)))
-        - 0.5 * L.shape[0] * np.log(2 * np.pi)
-    )
+def _pos(t, spacing):
+    """Time on [0, 1]: as is (continuous), or ordinal levels placed by spacing."""
+    if spacing is None:
+        return t
+    return np.concatenate([[0.0], np.cumsum(spacing)])[t.astype(int)]
 
 
-def _perm_lml(build_K, y, alpha, perm_idx):
-    lml = np.empty(len(perm_idx))
-    for s in range(0, len(perm_idx), _PERM_CHUNK):
-        lml[s : s + _PERM_CHUNK] = _lml_stack(
-            build_K(perm_idx[s : s + _PERM_CHUNK]), y, alpha
-        )
-    return lml
+def _kernel(shape, A, B):
+    """Time RBF + a * group offset + b * group-specific time curve.
+    A, B: (time, group, mask) per sample; group terms are masked out at a common baseline."""
+    ls, spacing, a, b = shape
+    (ta, ga, ma), (tb, gb, mb) = A, B
+    Kt = np.exp(-0.5 * np.subtract.outer(_pos(ta, spacing), _pos(tb, spacing)) ** 2 / ls**2)
+    if ga is None:
+        return Kt
+    Kg = np.equal.outer(ga, gb) * np.outer(ma, mb)
+    return Kt + a * Kg + b * Kt * Kg
 
 
-def _split_time_kernel(kernel, X):
-    """Split a fitted kernel into K(X) = K_time * K_cov. Time is column 0."""
-    X = np.asarray(X, dtype=float)
-    X_time = X.copy()
-    X_time[:, 1:] = 0.0
-    X_cov = X.copy()
-    X_cov[:, 0] = X[0, 0]
-    K_time = kernel(X_time)
-    K_cov = kernel(X_cov) / kernel.diag(X[:1])[0]
-    if not np.allclose(K_time * K_cov, kernel(X)):
-        raise ValueError("Fitted GP kernel is not separable in time and covariates.")
-    return K_time, K_cov
+def _trigamma_inverse(x):
+    """limma's Newton iteration for the inverse of the trigamma function."""
+    if x > 1e7:
+        return 1 / np.sqrt(x)
+    if x < 1e-6:
+        return 1 / x
+    y = 0.5 + 1 / x
+    for _ in range(50):
+        tri = polygamma(1, y)
+        dif = tri * (1 - tri / x) / polygamma(2, y)
+        y += dif
+        if -dif / y < 1e-8:
+            break
+    return y
 
 
-def _perm_lr_gp(kernel, X, y, alpha, lml_null, perms):
-    K_time, K_cov = _split_time_kernel(kernel, X)
-    lml = _perm_lml(
-        lambda p: K_time[p[:, :, None], p[:, None, :]] * K_cov,
-        y,
-        alpha,
-        _permutations(len(X), perms),
-    )
-    return 2 * (lml - lml_null)
+def _trend(x, y, at, bins=20):
+    """y smoothed over x: bin means over quantile bins of x, interpolated at at."""
+    edges = np.quantile(x, np.linspace(0, 1, bins + 1))
+    idx = np.clip(np.searchsorted(edges, x, side="right") - 1, 0, bins - 1)
+    return np.interp(at, pd.Series(x).groupby(idx).median(), pd.Series(y).groupby(idx).mean())
 
 
-def _perm_lr_gp_interaction(kernel_null, kernel_full, X, y, alpha, perms):
-    """Freedman-Lane: permute the residuals of the fitted null model.
-    """
-    X = np.asarray(X, dtype=float)
-    L_null = _chol_noise(kernel_null(X), alpha)
-    L_full = _chol_noise(kernel_full(X), alpha)
-    # Null posterior mean at X: K (K + alpha I)^-1 y = y - alpha (K + alpha I)^-1 y.
-    resid = alpha * cho_solve((L_null, True), y)
-    y_hat = y - resid
-    perm_idx = _permutations(len(X), perms)
-    lr = np.empty(perms)
-    for s in range(0, perms, _PERM_CHUNK):
-        Y_perm = y_hat + resid[perm_idx[s : s + _PERM_CHUNK]]
-        lr[s : s + _PERM_CHUNK] = 2 * (
-            _lml_rows(L_full, Y_perm) - _lml_rows(L_null, Y_perm)
-        )
-    return lr
+def _residual_design(samplesheet, time_col, interaction=None):
+    """Linear model for the noise variance: time as a factor (per interaction level) + the other covariates."""
+    cells = samplesheet[time_col].astype(str)
+    if interaction is not None:
+        cells = cells + "_" + samplesheet[interaction].astype(str)
+    other = samplesheet.drop(columns=[c for c in (time_col, interaction) if c is not None])
+    return np.hstack([pd.get_dummies(cells).to_numpy(dtype=float), _fixed_effects(other)[:, 1:]])
 
 
-def fit_gp(y, paramdic):
-    cov_encoded = paramdic["cov_encoded"]
-    perms = paramdic["perms"]
-    time = paramdic["time"]
-    time_grid = paramdic["time_grid"]
-    unique_times = paramdic["unique_times"]
-    fit_type = paramdic["fit_type"]
-    alpha = paramdic["alpha"]
-
-    if cov_encoded is not None:
-        X = np.hstack([time, cov_encoded.values])
-        X_null = cov_encoded.values
-    else:
-        X = time
-        X_null = np.ones((len(time), 1))
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", ConvergenceWarning)
-
-        # Set kernels
-        if cov_encoded is not None:
-            cte_kernel = C(1.0, (1e-5, 1e5)) * RBF(
-                length_scale=np.ones(cov_encoded.shape[1]),
-                length_scale_bounds=(1e-3, 1e3),
-            )
-        else:
-            cte_kernel = C(1.0, (1e-3, 1e3))
-        if fit_type == "ordinal":
-            base_kernel = C(1.0, (1e-5, 1e5)) * RBF(
-                length_scale=np.ones(X.shape[1]), length_scale_bounds=(1e-3, 1e3)
-            )
-            kernel = OrdinalKernel(base_kernel, unique_times)
-        else:
-            assert fit_type == "continuous"
-            kernel = C(1.0, (1e-5, 1e5)) * RBF(
-                length_scale=np.ones(X.shape[1]), length_scale_bounds=(1e-3, 1e3)
-            )
-        gp_cte = GaussianProcessRegressor(
-            kernel=cte_kernel, alpha=alpha, optimizer=None
-        )
-        gp_cte.fit(X_null, y)
-        lml_cte = gp_cte.log_marginal_likelihood()
-
-        gp = GaussianProcessRegressor(
-            kernel=kernel, alpha=alpha, n_restarts_optimizer=5
-        )
-        gp.fit(X, y)
-        lml_gp = gp.log_marginal_likelihood()
-
-        lr_obs = 2 * (lml_gp - lml_cte)
-
-        # PREDICTION
-        if cov_encoded is not None:
-            cov_ref = cov_encoded.mean(axis=0).values
-            X_test = np.hstack([time_grid, np.tile(cov_ref, (len(time_grid), 1))])
-        else:
-            X_test = time_grid
-        y_pred, y_std = gp.predict(X_test, return_std=True)
-
-        # DISTANCES
-        if fit_type == "ordinal":
-            distances = softmax(gp.kernel_.log_spacings)
-        else:
-            distances = np.array([])
-
-        # PERM - null model does not see time, so lml_cte holds for every permutation.
-        lr_perm = _perm_lr_gp(gp.kernel_, X, y, alpha, lml_cte, perms)
-        p_value = (np.sum(lr_perm >= lr_obs) + 1) / (len(lr_perm) + 1)
-        return y_pred, y_std, distances, lr_obs, p_value
+def _noise_prior(Y, X, moderate=True):
+    """Prior (d0, s0^2 per peak) on the noise variance, as limma's fitFDist on the residual
+    variances of the linear model X, with s0^2 trended over mean accessibility. d0 = 0 is no moderation."""
+    if not moderate:
+        return 0.0, np.ones(len(Y))
+    df = len(X) - np.linalg.matrix_rank(X)
+    if df == 0:
+        raise ValueError("No residual degrees of freedom for the noise variances: replicates per timepoint are needed.")
+    R = Y - (Y @ X) @ np.linalg.pinv(X)
+    s2 = (R**2).sum(axis=1) / df
+    # (near) zero variance rows removal
+    keep = s2 > _EPS
+    e = np.log(s2[keep]) - digamma(df / 2) + np.log(df / 2)
+    mean = Y.mean(axis=1)
+    trend = _trend(mean[keep], e, mean)
+    evar = np.mean((e - trend[keep]) ** 2) - polygamma(1, df / 2)
+    if evar <= 0:
+        return _D0_MAX, np.exp(trend)
+    d0 = min(2 * _trigamma_inverse(evar), _D0_MAX)
+    return d0, np.exp(trend + digamma(d0 / 2) - np.log(d0 / 2))
 
 
-def _lr_test_interaction(gp_null, gp_full, X, y, alpha, perms):
-    """LR and Freedman-Lane p-value of a fitted full GP against a nested null GP."""
-    lr_obs = 2 * (
-        gp_full.log_marginal_likelihood() - gp_null.log_marginal_likelihood()
-    )
-    if lr_obs < _INT_LR_TOL:
-        return 0.0, 1.0
-    lr_perm = _perm_lr_gp_interaction(
-        gp_null.kernel_, gp_full.kernel_, X, y, alpha, perms
-    )
-    return lr_obs, (np.sum(lr_perm >= lr_obs) + 1) / (len(lr_perm) + 1)
+def _score(quad, m, prior):
+    """Log likelihood in the noise variance part, s2 integrated out (up to a per-row constant).
+    quad: rows x ratios, z' (rK + I)^-1 z."""
+    d0, s0 = prior
+    if d0 == 0:
+        return -0.5 * m * np.log(quad / m + _EPS)
+    return -0.5 * (m + d0) * np.log1p(quad / (d0 * s0[:, None]))
 
 
-def _make_kernel_triple(fit_type, t_idx, i_idx, n_idx, unique_times):
-    if fit_type == "ordinal":
-        base = C(1.0, (1e-5, 1e5)) * RBF(
-            length_scale=1.0, length_scale_bounds=(1e-3, 1e3)
-        )
-        k_t = SlicedOrdinalKernel(base, unique_times)
-    else:
-        k_t = SlicedRBF(
-            t_idx, length_scale=np.ones(len(t_idx)), length_scale_bounds=(1e-3, 1e3)
-        )
-    k_i = SlicedRBF(
-        i_idx, length_scale=np.full(len(i_idx), 0.5), length_scale_bounds="fixed"
-    )
-    k_n = (
-        SlicedRBF(
-            n_idx, length_scale=np.ones(len(n_idx)), length_scale_bounds=(1e-3, 1e3)
-        )
-        if n_idx is not None
-        else None
-    )
-    return k_t, k_i, k_n
+def _lml0(Z, prior):
+    """Log likelihood without GP."""
+    return _score((Z**2).sum(axis=1)[:, None], Z.shape[1], prior)[:, 0]
 
 
-def fit_gp_interaction(y, paramdic):
-    time = paramdic["time"]
-    int_encoded = paramdic["int_encoded"]
-    nuis_encoded = paramdic["nuis_encoded"]
-    perms = paramdic["perms"]
-    alpha = paramdic["alpha"]
-    time_grid = paramdic["time_grid"]
-    fit_type = paramdic["fit_type"]
-    unique_times = paramdic["unique_times"]
-    baseline = paramdic.get("baseline")
-
-    if nuis_encoded is not None:
-        X = np.hstack([time, int_encoded, nuis_encoded])
-    else:
-        X = np.hstack([time, int_encoded])
-
-    t_idx = list(range(time.shape[1]))
-    i_start = time.shape[1]
-    i_idx = list(range(i_start, i_start + int_encoded.shape[1]))
-    n_idx = (
-        list(
-            range(
-                i_start + int_encoded.shape[1],
-                i_start + int_encoded.shape[1] + nuis_encoded.shape[1],
-            )
-        )
-        if nuis_encoded is not None
-        else None
-    )
-
-    # Three nested models:
-    #   shared: one time curve for all levels (+ nuisance)
-    #   shift:  shared + a constant offset per level
-    #   full:   shift + a time-varying offset per level (time:interaction)
-    # With a common baseline, both offsets are masked out at the baseline timepoint.
-    k_t_shared, _, k_n_shared = _make_kernel_triple(
-        fit_type, t_idx, i_idx, n_idx, unique_times
-    )
-    kernel_shared = k_t_shared
-    if k_n_shared is not None:
-        kernel_shared += k_n_shared
-    kernel_shared = C(1.0, (1e-5, 1e5)) * kernel_shared
-
-    k_t_shift, k_i_shift, k_n_shift = _make_kernel_triple(
-        fit_type, t_idx, i_idx, n_idx, unique_times
-    )
-    k_t_int, k_i_int, _ = _make_kernel_triple(
-        fit_type, t_idx, i_idx, n_idx, unique_times
-    )
-    k_offset = k_i_shift
-    k_varying = k_t_int * k_i_int
-    if baseline is not None:
-        k_offset = BaselineMask(baseline) * k_offset
-        k_varying = BaselineMask(baseline) * k_varying
-
-    kernel_shift = k_t_shift + k_offset
-    if k_n_shift is not None:
-        kernel_shift += k_n_shift
-    kernel_shift = C(1.0, (1e-5, 1e5)) * kernel_shift
-
-    kernel_full = kernel_shift + C(1.0, (1e-2, 1e2)) * k_varying
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", ConvergenceWarning)
-        gp_shared, gp_shift, gp_full = [
-            GaussianProcessRegressor(
-                kernel=k, alpha=alpha, n_restarts_optimizer=5
-            ).fit(X, y)
-            for k in (kernel_shared, kernel_shift, kernel_full)
-        ]
-
-    # PREDICTION
-
-    ref_level = np.zeros((1, int_encoded.shape[1]))
-    int_levels = np.vstack([ref_level, np.eye(int_encoded.shape[1])])
-
-    if nuis_encoded is not None:
-        nuis_ref = np.mean(nuis_encoded, axis=0, keepdims=True)
-
-    y_pred_list, y_std_list = [], []
-    for int_ref in int_levels:
-        int_ref = int_ref[np.newaxis, :]
-        if nuis_encoded is not None:
-            X_test = np.hstack(
-                [
-                    time_grid,
-                    np.repeat(int_ref, len(time_grid), axis=0),
-                    np.repeat(nuis_ref, len(time_grid), axis=0),
-                ]
-            )
-        else:
-            X_test = np.hstack(
-                [
-                    time_grid,
-                    np.repeat(int_ref, len(time_grid), axis=0),
-                ]
-            )
-        yp, ys = gp_full.predict(X_test, return_std=True)
-        y_pred_list.append(yp)
-        y_std_list.append(ys)
-
-    y_pred_arr = np.vstack(y_pred_list)
-    y_std_arr = np.vstack(y_std_list)
-
-    # ORDINAL DISTANCES
-    if fit_type == "ordinal":
-
-        def _find_ordinal(k):
-            if isinstance(k, SlicedOrdinalKernel):
-                return k
-            for attr in ("k1", "k2"):
-                if hasattr(k, attr):
-                    found = _find_ordinal(getattr(k, attr))
-                    if found is not None:
-                        return found
-            return None
-
-        ok = _find_ordinal(gp_full.kernel_)
-        distances = softmax(ok.log_spacings) if ok is not None else np.array([])
-    else:
-        distances = np.array([])
-
-    # full vs shared: any difference between levels (offset and/or time-varying).
-    lr_obs, p_value = _lr_test_interaction(gp_shared, gp_full, X, y, alpha, perms)
-    # full vs shift: time-varying differences only.
-    lr_shape, p_shape = _lr_test_interaction(gp_shift, gp_full, X, y, alpha, perms)
-    return y_pred_arr, y_std_arr, distances, lr_obs, p_value, lr_shape, p_shape
+def _lml(Q, K, Z, prior, ratios):
+    """Log likelihood of the rows of Z (projected data) under kernel K, per signal-to-noise ratio."""
+    lam, U = np.linalg.eigh(Q.T @ K @ Q)
+    lam_r = np.outer(np.clip(lam, 0, None), ratios)
+    quad = ((Z @ U) ** 2) @ (1 / (1 + lam_r))
+    return _score(quad, Q.shape[1], prior) - 0.5 * np.log1p(lam_r).sum(axis=0)
 
 
-def log_progress(results, total, label, logfile, every=60):
-    """Yield results, writing progress and ETA to stderr and logfile."""
-    start = last = time.monotonic()
-    with open(logfile, "w") as log:
-        _line = f"{label}: fitting {total} peaks"
-        print(_line, file=sys.stderr, flush=True)
-        print(_line, file=log, flush=True)
-        for done, result in enumerate(results, 1):
-            yield result
-            now = time.monotonic()
-            if now - last >= every or done == total:
-                last = now
-                elapsed = now - start
-                eta = elapsed / done * (total - done)
-                _line = (
-                    f"{label}: {done}/{total} peaks ({done / total:.0%}) | "
-                    f"{done / elapsed:.1f} peaks/s | "
-                    f"elapsed {timedelta(seconds=round(elapsed))} | "
-                    f"ETA {timedelta(seconds=round(eta))}"
-                )
-                print(_line, file=sys.stderr, flush=True)
-                print(_line, file=log, flush=True)
-
-
-def log_cpm(count_matrix):
-    """log1p CPM, the GP input."""
-    return np.log1p(count_matrix.div(count_matrix.sum(axis=0), axis=1) * 1e6)
-
-
-def _ordinal_subset(samplesheet, comparison):
-    """Samples at the ordinal levels, levels cast to the dtype of the time column."""
-    levels = comparison["order"]
-    _dtype = samplesheet[comparison["time"]].dtype
-    levels_case = [_dtype.type(i) for i in levels]
-    samples = [
-        sam
-        for sam in samplesheet.index
-        if samplesheet.loc[sam, comparison["time"]] in levels_case
+def _scan(grid, Z, prior, models=None):
+    """Fit the rows of Z (projected data) over grid.shapes x _RATIOS, per model (a boolean mask over shapes).
+    Returns per model: best log likelihood, best shape and ratio index."""
+    models = models if models is not None else [np.ones(len(grid.shapes), bool)]
+    fits = [
+        (np.full(len(Z), -np.inf), np.zeros(len(Z), int), np.zeros(len(Z), int)) for _ in models
     ]
-    return samplesheet.loc[samples], levels, levels_case
+    for i, shape in enumerate(grid.shapes):
+        lml = _lml(grid.Q, _kernel(shape, grid.A, grid.A), Z, prior, _RATIOS)
+        r = lml.argmax(axis=1)
+        v = lml[np.arange(len(Z)), r]
+        for (b_lml, b_shape, b_ratio), on in zip(fits, models):
+            if on[i]:
+                up = v > b_lml
+                b_lml[up], b_shape[up], b_ratio[up] = v[up], i, r[up]
+    return fits
 
 
-def _ordinal_time(samplesheet, comparison, levels):
-    """Ordinal time as 0..n-1, following levels."""
-    time_map = {t: i for i, t in enumerate(levels)}
-    times = samplesheet[comparison["time"]].values.astype(str)
-    times = np.array([time_map[t] for t in times], dtype=float)[:, None]
-    unique_times = np.arange(len(levels), dtype=float)
-    return times, unique_times, unique_times[:, None]
+def _lr(lml_full, lml_null):
+    lr = 2 * (lml_full - lml_null)
+    return np.where(lr < _LR_TOL, 0.0, lr)
 
 
-def _fit_peaks(fit_fun, norm, params, threads, label, logfile):
-    return list(
-        log_progress(
-            Parallel(n_jobs=threads, return_as="generator")(
-                delayed(fit_fun)(row.values, params) for _, row in norm.iterrows()
-            ),
-            total=norm.shape[0],
-            label=label,
-            logfile=logfile,
-        )
-    )
+def _predict(Y, F, F_ref, grid, best_shape, best_ratio, B, prior):
+    """Plug-in GLS posterior mean and std of the rows of Y at samples B, with fixed effects F_ref."""
+    d0, s0 = prior
+    m = grid.Q.shape[1]
+    mean = np.empty((len(Y), len(B[0])))
+    std = np.empty_like(mean)
+    keys = best_shape * len(_RATIOS) + best_ratio
+    for key in np.unique(keys):
+        rows = np.flatnonzero(keys == key)
+        shape, s = grid.shapes[key // len(_RATIOS)], _RATIOS[key % len(_RATIOS)]
+        K, Kx = _kernel(shape, grid.A, grid.A), _kernel(shape, B, grid.A)
+        Vi = np.linalg.inv(s * K + np.eye(len(K)))
+        beta = np.linalg.pinv(F.T @ Vi @ F) @ F.T @ Vi @ Y[rows].T
+        R = Y[rows].T - F @ beta
+        w = Vi @ R
+        mean[rows] = (F_ref @ beta + s * Kx @ w).T
+        var = s * np.diag(_kernel(shape, B, B)) - s**2 * np.sum((Kx @ Vi) * Kx, axis=1)
+        sigma2 = ((R * w).sum(axis=0) + d0 * s0[rows]) / (m + d0)
+        std[rows] = np.sqrt(np.clip(np.outer(sigma2, var), 0, None))
+    return mean, std
+
+
+def _freedman_lane(Y, fitted, Q, prior, perms, rng):
+    """perms permuted peaks, projected: a random peak's null fit plus its permuted residuals, and the peaks drawn.
+    Moderated LRs depend on the residual scale, which permutation does not keep null-like (a permuted
+    differential peak is far noisier than its s0^2): its sum of squares is drawn as s0^2 * m * F(m, d0)."""
+    rows = rng.integers(len(Y), size=perms)
+    cols = rng.permuted(np.tile(np.arange(Y.shape[1]), (perms, 1)), axis=1)
+    R = (Y - fitted)[rows[:, None], cols] @ Q
+    d0, s0 = prior
+    if d0 > 0:
+        m = Q.shape[1]
+        ss = np.maximum((R**2).sum(axis=1), _EPS)
+        R *= np.sqrt(s0[rows] * m * rng.f(m, d0, size=perms) / ss)[:, None]
+    return fitted[rows] @ Q + R, rows
+
+
+def _pooled_p(lr_obs, lr_null):
+    null = np.sort(lr_null)
+    return (len(null) - np.searchsorted(null, lr_obs, side="left") + 1) / (len(null) + 1)
+
+
+def _lr_test(Y, F, grid, prior, null_fit, full_fit, null_mask, perms, rng):
+    """Observed LR and its pooled Freedman-Lane p-value, both models refitted on every permutation.
+    null_mask None: the null is the fixed effects only."""
+    lr_obs = _lr(full_fit[0], null_fit[0])
+    fitted, _ = _predict(Y, F, F, grid, *null_fit[1:3], grid.A, prior)
+    Zp, rows = _freedman_lane(Y, fitted, grid.Q, prior, perms, rng)
+    # Every permuted peak keeps the prior of the peak it was drawn from.
+    prior_p = (prior[0], prior[1][rows])
+    if null_mask is None:
+        (full_p,) = _scan(grid, Zp, prior_p)
+        null_p = _lml0(Zp, prior_p)
+    else:
+        null_p, full_p = _scan(grid, Zp, prior_p, [null_mask, np.ones(len(grid.shapes), bool)])
+        null_p = null_p[0]
+    return lr_obs, _pooled_p(lr_obs, _lr(full_p[0], null_p))
+
+
+def read_counts(path):
+    """Count matrix (peakset/counts.tsv) as peaks (chr|start|end) x samples."""
+    counts = pd.read_csv(path, sep="\t", dtype={"#chr": str})
+    counts.index = counts[["#chr", "start", "end"]].astype(str).agg("|".join, axis=1)
+    return counts.drop(columns=["#chr", "start", "end"])
+
+
+def read_size_factors(path):
+    """Size factors from peakset/scalefactors.txt, which holds their reciprocals (for deepTools)."""
+    return 1 / pd.read_csv(path, sep=" ", header=None, index_col=0).iloc[:, 0]
+
+
+def filter_peaks(count_matrix, min_cpm=1.0, min_frac=0.5):
+    """Peaks with CPM >= min_cpm in at least min_frac of the samples."""
+    cpm = count_matrix / count_matrix.sum(axis=0) * 1e6
+    return count_matrix[(cpm >= min_cpm).mean(axis=1) >= min_frac]
+
+
+def log_cpm(count_matrix, size_factors=None):
+    """log1p CPM, the GP input. size_factors: TMM norm factor * library size / 1e6 per sample (scalefactors.R)."""
+    if size_factors is None:
+        size_factors = count_matrix.sum(axis=0) / 1e6
+    return np.log1p(count_matrix.div(size_factors[count_matrix.columns], axis=1))
+
+
+def _fixed_effects(covars):
+    """Intercept + dummy-encoded covariates."""
+    if covars.shape[1] == 0:
+        return np.ones((len(covars), 1))
+    dummies = pd.get_dummies(covars, drop_first=True).to_numpy(dtype=float)
+    return np.hstack([np.ones((len(covars), 1)), dummies])
+
+
+def _samples(samplesheet, comparison, interaction=None, log=print):
+    """Samples of a comparison and its ordinal levels (level in order -> time value, None for continuous time).
+    Ordinal: only samples at the levels, for an interaction only levels observed for every interaction level.
+    Common baseline: the baseline samples are moved to the first level of every interaction covariate."""
+    time_col = comparison["time"]
+    common_baseline = comparison.get("common_baseline", False)
+    levels = None
+    if comparison["time_type"] == "ordinal":
+        # Levels cast to the dtype of the time column (e.g. "0" for integer time).
+        levels = {lvl: samplesheet[time_col].dtype.type(lvl) for lvl in comparison["order"]}
+        samplesheet = samplesheet[samplesheet[time_col].isin(list(levels.values()))]
+    first = next(iter(levels.values())) if levels else samplesheet[time_col].min()
+    if common_baseline:
+        baseline = samplesheet[time_col] == first
+        samplesheet = samplesheet.copy()
+        interactions = comparison["interaction"]
+        for col in [interactions] if isinstance(interactions, str) else interactions:
+            samplesheet.loc[baseline, col] = samplesheet.loc[~baseline, col].min()
+    if levels and interaction:
+        complete = samplesheet.groupby(time_col)[interaction].nunique() == samplesheet[interaction].nunique()
+        complete[first] |= common_baseline
+        dropped = [lvl for lvl, value in levels.items() if not complete[value]]
+        if dropped:
+            msg = f"Interaction {interaction}: dropping timepoints {dropped}, not observed for every {interaction} level."
+            if not complete[first]:
+                msg += (
+                    f" If {dropped[0]} is a baseline shared by all {interaction} levels (e.g. untreated),"
+                    " set 'common_baseline: true' in the comparison."
+                )
+            log(msg)
+            levels = {lvl: value for lvl, value in levels.items() if lvl not in dropped}
+            samplesheet = samplesheet[samplesheet[time_col].isin(list(levels.values()))]
+        if len(levels) < 2:
+            raise ValueError(
+                f"Interaction {interaction}: fewer than 2 timepoints are observed for every {interaction} level "
+                f"({list(levels)}); cannot test the interaction."
+            )
+    return samplesheet, levels
+
+
+def _time(samplesheet, comparison, gp_timesteps, levels):
+    """Sample times and prediction grid (continuous: scaled to [0, 1], ordinal: level index), and its column names."""
+    time = samplesheet[comparison["time"]]
+    if levels:
+        index = {value: i for i, value in enumerate(levels.values())}
+        return time.map(index).to_numpy(dtype=float), np.arange(len(levels), dtype=float), list(levels)
+    t = time.to_numpy(dtype=float)
+    lo, hi = t.min(), t.max()
+    colnames = np.linspace(lo, hi, gp_timesteps)
+    return (t - lo) / (hi - lo), (colnames - lo) / (hi - lo), colnames
+
+
+def _spacing_nll(x, n, Q, A, z, prior, a, b, alpha):
+    """Negative log posterior of one peak. x: spacing logits, log lengthscale, log ratio.
+    Symmetric Dirichlet(alpha) prior on the spacing, alpha = 1 is flat."""
+    spacing = softmax(x[:n])
+    K = _kernel((np.exp(x[n]), spacing, a, b), A, A)
+    return -_lml(Q, K, z[None], prior, np.exp(x[n + 1 :]))[0, 0] - (alpha - 1) * np.log(spacing).sum()
+
+
+def _fit_spacing(x0, z, s0, a, b, Q, A, d0, alpha):
+    n = len(x0) - 2
+    bounds = [(-10, 10)] * n + [tuple(np.log(_LENGTHSCALES[[0, -1]])), tuple(np.log(_RATIOS[[1, -1]]))]
+    args = (n, Q, A, z, (d0, np.array([s0])), a, b, alpha)
+    return softmax(minimize(_spacing_nll, x0, args, method="L-BFGS-B", bounds=bounds).x[:n])
+
+
+def _equal_spacing(levels):
+    return np.full(len(levels) - 1, 1 / (len(levels) - 1)) if levels else None
+
+
+def _distances(Z, grid, best_shape, best_ratio, prior, levels, index, alpha, threads):
+    """Pseudodistances per peak: the spacing between subsequent levels (summing to 1) with the highest
+    posterior, jointly with lengthscale and ratio, from the grid fit (equal spacing) on. Descriptive, no test.
+    Peaks without time signal (ratio 0) keep equal spacing."""
+    if not levels:
+        return pd.DataFrame(index=index)
+    out = np.tile(_equal_spacing(levels), (len(Z), 1))
+    n = out.shape[1]
+    d0, s0 = prior
+    rows = np.flatnonzero(best_ratio > 0)
+    shapes = [grid.shapes[best_shape[i]] for i in rows]
+    x0 = [np.r_[np.zeros(n), np.log([s[0], _RATIOS[best_ratio[i]]])] for s, i in zip(shapes, rows)]
+    args = (x0, Z[rows], s0[rows], [s[2] for s in shapes], [s[3] for s in shapes])
+    fit = delayed(functools.partial(_fit_spacing, Q=grid.Q, A=grid.A, d0=d0, alpha=alpha))
+    # One single-threaded fit per process.
+    with parallel_config(backend="loky", inner_max_num_threads=1):
+        fits = Parallel(n_jobs=threads)(fit(*a) for a in zip(*args))
+    if len(rows):
+        out[rows] = fits
+    cols = [f"{lo}-{hi}" for lo, hi in zip(levels, list(levels)[1:])]
+    return pd.DataFrame(out, index=index, columns=cols)
 
 
 def run_gp(
@@ -422,51 +357,46 @@ def run_gp(
     samplesheet,
     comparison,
     perms,
-    alpha,
     gp_timesteps,
+    size_factors=None,
+    moderate=True,
+    spacing_alpha=2.0,
     threads=1,
     label="GP",
     logfile=os.devnull,
 ):
     """GP time test per peak. count_matrix: peaks x samples, samplesheet: samples x covariates.
+    perms: number of permuted peaks in the pooled null.
+    moderate: empirical Bayes moderation of the noise variances.
+    spacing_alpha: Dirichlet prior on the ordinal spacing, > 1 shrinks towards equal spacing, 1 = no shrinkage.
+    threads: BLAS threads and processes for the pseudodistances.
     Returns results, predictions, prediction std, ordinal distances and the normalised counts."""
-    if comparison["time_type"] == "ordinal":
-        samplesheet, levels, _ = _ordinal_subset(samplesheet, comparison)
-        times, unique_times, time_grid = _ordinal_time(samplesheet, comparison, levels)
-        colnames = levels
-    else:
-        assert comparison["time_type"] == "continuous"
-        times = samplesheet[comparison["time"]].values[:, None]
-        time_grid = np.linspace(times.min(), times.max(), gp_timesteps)[:, None]
-        unique_times = None
-        colnames = time_grid.ravel()
-    norm = log_cpm(count_matrix[list(samplesheet.index)])
+    log = _logger(label, logfile)
+    samplesheet, levels = _samples(samplesheet, comparison, log=log)
+    t, t_grid, colnames = _time(samplesheet, comparison, gp_timesteps, levels)
+    norm = log_cpm(count_matrix[samplesheet.index], size_factors)
+    Y = norm.to_numpy(dtype=float)
+    F = _fixed_effects(samplesheet.drop(columns=[comparison["time"]]))
+    grid = _make_grid(null_space(F.T), _equal_spacing(levels), (t, None, None))
+    with threadpool_limits(threads):
+        prior = _noise_prior(Y, _residual_design(samplesheet, comparison["time"]), moderate)
+        rng = np.random.default_rng(_SEED)
+        log(f"fitting {len(Y)} peaks over {len(grid.shapes) * len(_RATIOS)} grid points, prior df {prior[0]:.1f}")
 
-    # Other covariates
-    cov_encoded = None
-    if len(samplesheet.columns) > 1:
-        covars = samplesheet.drop(columns=[comparison["time"]])
-        cov_encoded = pd.get_dummies(covars, drop_first=True)
+        Z = Y @ grid.Q
+        (full_fit,) = _scan(grid, Z, prior)
+        null_fit = (_lml0(Z, prior), np.zeros(len(Y), int), np.zeros(len(Y), int))
+        log(f"fitted, refitting {perms} permuted peaks")
+        lr_obs, p_value = _lr_test(Y, F, grid, prior, null_fit, full_fit, None, perms, rng)
+        log("permutations done")
 
-    params = {
-        "time": times,
-        "time_grid": time_grid,
-        "unique_times": unique_times,
-        "cov_encoded": cov_encoded,
-        "perms": perms,
-        "alpha": alpha,
-        "fit_type": comparison["time_type"],
-    }
-    results = _fit_peaks(fit_gp, norm, params, threads, label, logfile)
-    y_preds, y_stds, distances, lr_obs, pvals = zip(*results)
-
-    y_pred = pd.DataFrame(np.vstack(y_preds), index=norm.index, columns=colnames)
-    y_std = pd.DataFrame(np.vstack(y_stds), index=norm.index, columns=colnames)
-    distances = pd.DataFrame(np.vstack(distances), index=norm.index)
-    if not distances.empty:
-        distances.columns = [f"{a}-{b}" for a, b in zip(levels, levels[1:])]
-    results = pd.DataFrame({"lr_obs": lr_obs, "p_value": pvals}, index=norm.index)
-    _, results["FDR"], _, _ = multipletests(results["p_value"], method="fdr_bh")
+        F_ref = np.tile(F.mean(axis=0), (len(t_grid), 1))
+        y_pred, y_std = _predict(Y, F, F_ref, grid, *full_fit[1:3], (t_grid, None, None), prior)
+        distances = _distances(Z, grid, *full_fit[1:3], prior, levels, norm.index, spacing_alpha, threads)
+    y_pred = pd.DataFrame(y_pred, index=norm.index, columns=colnames)
+    y_std = pd.DataFrame(y_std, index=norm.index, columns=colnames)
+    results = pd.DataFrame({"lr_obs": lr_obs, "p_value": p_value}, index=norm.index)
+    results["FDR"] = multipletests(results["p_value"], method="fdr_bh")[1]
     return results, y_pred, y_std, distances, norm
 
 
@@ -476,101 +406,71 @@ def run_gp_interaction(
     comparison,
     interaction,
     perms,
-    alpha,
     gp_timesteps,
+    size_factors=None,
+    moderate=True,
+    spacing_alpha=2.0,
     threads=1,
     label="GP interaction",
     logfile=os.devnull,
 ):
     """GP interaction test per peak. count_matrix: peaks x samples, samplesheet: samples x covariates.
+    perms: number of permuted peaks in each pooled null. moderate, spacing_alpha, threads: as in run_gp.
     Returns results, predictions, prediction std (per interaction level) and ordinal distances."""
+    log = _logger(label, logfile)
     time_col = comparison["time"]
-    # First timepoint is shared by all interaction levels (e.g. untreated baseline).
+    samplesheet, levels = _samples(samplesheet, comparison, interaction, log)
+    t, t_grid, colnames = _time(samplesheet, comparison, gp_timesteps, levels)
+    norm = log_cpm(count_matrix[samplesheet.index], size_factors)
+    Y = norm.to_numpy(dtype=float)
+    # Nuisance covariates as fixed effects, the interaction covariate enters the GP.
+    F = _fixed_effects(samplesheet.drop(columns=[time_col, interaction]))
+    int_labels = sorted(samplesheet[interaction].unique())
+    g = pd.Categorical(samplesheet[interaction], categories=int_labels).codes
+    # Group terms are masked at a common baseline (time 0, for continuous and ordinal time).
     common_baseline = comparison.get("common_baseline", False)
-    if comparison["time_type"] == "ordinal":
-        samplesheet, levels, levels_case = _ordinal_subset(samplesheet, comparison)
-        n_int = samplesheet[interaction].nunique()
-        keep = [
-            samplesheet.loc[samplesheet[time_col] == lvl, interaction].nunique() == n_int
-            for lvl in levels_case
+    mask = (t != 0) if common_baseline else np.ones(len(t))
+    grid_mask = (t_grid != 0) if common_baseline else np.ones(len(t_grid))
+
+    # Main test, full vs shared:
+    #   shared: one time curve for all levels (a = b = 0)
+    #   full:   shared + a constant (a) and a time-varying (b) offset per level
+    spacing = _equal_spacing(levels)
+    A = (t, g, mask)
+    grid = _make_grid(null_space(F.T), spacing, A, _WEIGHTS, _WEIGHTS)
+    shared = np.array([s[2] == 0 and s[3] == 0 for s in grid.shapes])
+    # Shape test: the constant offset per level is a fixed effect (masked at a common baseline),
+    # projected out, so a has no effect and only time-varying offsets (b) are tested.
+    F_shape = np.hstack([F, np.eye(len(int_labels))[g][:, 1:] * mask[:, None]])
+    grid_shape = _make_grid(null_space(F_shape.T), spacing, A, (0.0,), _WEIGHTS)
+    shared_shape = np.array([s[3] == 0 for s in grid_shape.shapes])
+    with threadpool_limits(threads):
+        prior = _noise_prior(Y, _residual_design(samplesheet, time_col, interaction), moderate)
+        rng = np.random.default_rng(_SEED)
+        log(f"fitting {len(Y)} peaks over {len(grid.shapes) * len(_RATIOS)} grid points, prior df {prior[0]:.1f}")
+
+        Z = Y @ grid.Q
+        shared_fit, full_fit = _scan(grid, Z, prior, [shared, np.ones(len(grid.shapes), bool)])
+        shape_fits = _scan(grid_shape, Y @ grid_shape.Q, prior, [shared_shape, np.ones(len(grid_shape.shapes), bool)])
+        log(f"fitted, refitting 2 x {perms} permuted peaks")
+        lr_obs, p_value = _lr_test(Y, F, grid, prior, shared_fit, full_fit, shared, perms, rng)
+        lr_shape, p_shape = _lr_test(Y, F_shape, grid_shape, prior, *shape_fits, shared_shape, perms, rng)
+        log("permutations done")
+
+        F_ref = np.tile(F.mean(axis=0), (len(t_grid), 1))
+        preds = [
+            _predict(Y, F, F_ref, grid, *full_fit[1:3], (t_grid, np.full(len(t_grid), code), grid_mask), prior)
+            for code in range(len(int_labels))
         ]
-        # A common baseline doesn't need every level.
-        if common_baseline:
-            keep[0] = True
-        if not all(keep):
-            msg = (
-                f"Interaction {interaction}: dropping timepoints "
-                f"{[lvl for lvl, k in zip(levels, keep) if not k]}, not observed "
-                f"for every {interaction} level."
-            )
-            if not keep[0]:
-                msg += (
-                    f" If {levels[0]} is a baseline shared by all {interaction} levels "
-                    "(e.g. untreated), set 'common_baseline: true' in the comparison."
-                )
-            print(msg)
-            levels = [lvl for lvl, k in zip(levels, keep) if k]
-            levels_case = [lvl for lvl, k in zip(levels_case, keep) if k]
-            samplesheet = samplesheet[samplesheet[time_col].isin(levels_case)]
-        if len(levels) < 2:
-            raise ValueError(
-                f"Interaction {interaction}: fewer than 2 timepoints are observed for "
-                f"every {interaction} level ({levels}); cannot test the interaction."
-            )
-        times, unique_times, time_grid = _ordinal_time(samplesheet, comparison, levels)
-        baseline = 0.0 if common_baseline else None
-        colnames = levels
-    else:
-        assert comparison["time_type"] == "continuous"
-        times = samplesheet[time_col].values[:, None]
-        time_grid = np.linspace(times.min(), times.max(), gp_timesteps)[:, None]
-        unique_times = sorted(samplesheet[time_col].unique())
-        # time_grid starts at times.min(), so predictions there are masked too.
-        baseline = float(times.min()) if common_baseline else None
-        colnames = time_grid.ravel()
-    norm = log_cpm(count_matrix[list(samplesheet.index)])
-
-    # Nuisance covariates, can become constant after dropping timepoints.
-    nuis_encoded = None
-    if len(samplesheet.columns) > 2:
-        covars = samplesheet.drop(columns=[time_col, interaction])
-        nuis_encoded = pd.get_dummies(covars, drop_first=True)
-        if nuis_encoded.shape[1] == 0:
-            nuis_encoded = None
-    int_encoded = pd.get_dummies(samplesheet[interaction], drop_first=True)
-    all_levels = sorted(samplesheet[interaction].unique())
-    ref = [level for level in all_levels if level not in int_encoded.columns]
-    int_labels = ref + list(int_encoded.columns)
-
-    params = {
-        "time": times,
-        "time_grid": time_grid,
-        "unique_times": unique_times,
-        "nuis_encoded": nuis_encoded,
-        "int_encoded": int_encoded,
-        "int_labels": int_labels,
-        "perms": perms,
-        "alpha": alpha,
-        "fit_type": comparison["time_type"],
-        "baseline": baseline,
-    }
-    results = _fit_peaks(fit_gp_interaction, norm, params, threads, label, logfile)
-    y_preds, y_stds, distances, lr_obs, pvals, lr_shape, p_shape = zip(*results)
-
-    midx = pd.MultiIndex.from_arrays(
-        [np.repeat(norm.index, len(int_labels)), np.tile(int_labels, len(norm.index))],
-        names=["gene", "interaction"],
-    )
-    y_pred = pd.DataFrame(np.vstack(y_preds), index=midx, columns=colnames)
-    y_std = pd.DataFrame(np.vstack(y_stds), index=midx, columns=colnames)
-    distances = pd.DataFrame(np.vstack(distances), index=norm.index)
-    if not distances.empty:
-        distances.columns = [f"{a}-{b}" for a, b in zip(levels, levels[1:])]
+        distances = _distances(Z, grid, *full_fit[1:3], prior, levels, norm.index, spacing_alpha, threads)
+    # Rows: per peak, one row per interaction level.
+    midx = pd.MultiIndex.from_product([norm.index, int_labels], names=["peak", "interaction"])
+    y_pred = pd.DataFrame(np.stack([p[0] for p in preds], axis=1).reshape(-1, len(t_grid)), index=midx, columns=colnames)
+    y_std = pd.DataFrame(np.stack([p[1] for p in preds], axis=1).reshape(-1, len(t_grid)), index=midx, columns=colnames)
     # lr_obs/p_value/FDR: any difference between levels (offset and/or time-varying).
-    # *_shape: time-varying differences only, adjusted stage-wise in gp_postprocess.
+    # *_shape: time-varying differences only, adjusted stage-wise in rules/scripts/gp.py.
     results = pd.DataFrame(
-        {"lr_obs": lr_obs, "p_value": pvals, "lr_shape": lr_shape, "p_shape": p_shape},
-        index=norm.index,
+        {"lr_obs": lr_obs, "p_value": p_value, "lr_shape": lr_shape, "p_shape": p_shape}, index=norm.index
     )
-    _, results["FDR"], _, _ = multipletests(results["p_value"], method="fdr_bh")
+    results["FDR"] = multipletests(results["p_value"], method="fdr_bh")[1]
     return results, y_pred, y_std, distances

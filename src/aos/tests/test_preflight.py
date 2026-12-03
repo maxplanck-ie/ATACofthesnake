@@ -1,17 +1,14 @@
 from pathlib import Path
 
+import pandas as pd
 import pytest
+import yaml
 
 from aos.preflight import Preflight
 
 
 class TestPreflight:
     def test_samplesheets(self, sspath):
-        # No replicates
-        with pytest.raises(AssertionError):
-            Preflight.validate_samplesheet(
-                sspath / "noreps.tsv", sspath / "correctcomp.yaml"
-            )
         # Bam files present
         Preflight.validate_samplesheet(
             sspath / "correct.tsv", sspath / "bamdir_correct"
@@ -21,6 +18,27 @@ class TestPreflight:
             Preflight.validate_samplesheet(
                 sspath / "correct.tsv", sspath / "bamdir_incorrect"
             )
+
+    def test_replicates(self, tmp_path):
+        # Batch = replicate: one sample per time and batch, but replicates per timepoint.
+        ss = pd.DataFrame({"sample": [f"s{i}" for i in range(6)], "time": [0, 0, 1, 1, 2, 2], "batch": ["b0", "b1"] * 3})
+        comp = {
+            "gp": {"type": "timecourse", "time": "time", "time_type": "continuous"},
+            "lrt": {"type": "reduced", "design": "~batch + time", "reduced": "~batch"},
+        }
+        (tmp_path / "comp.yaml").write_text(yaml.dump(comp))
+        ss.to_csv(tmp_path / "ss.tsv", sep="\t", index=False)
+        Preflight.validate_comparison(tmp_path / "comp.yaml", tmp_path / "ss.tsv")
+        # One sample per timepoint.
+        ss.iloc[::2].to_csv(tmp_path / "ss.tsv", sep="\t", index=False)
+        with pytest.raises(AssertionError):
+            Preflight.validate_comparison(tmp_path / "comp.yaml", tmp_path / "ss.tsv")
+
+    def test_reduced_interaction(self, comppath, tmp_path):
+        # A reduced model may hold interaction terms.
+        comp = {"lrt": {"type": "reduced", "design": "~time*treatment + genotype", "reduced": "~time*treatment"}}
+        (tmp_path / "comp_reduced_int.yaml").write_text(yaml.dump(comp))
+        Preflight.validate_comparison(tmp_path / "comp_reduced_int.yaml", comppath / "ss.tsv")
 
     def test_optionalpath(self):
         assert Preflight.optional_paths(None) is None

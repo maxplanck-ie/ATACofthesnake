@@ -5,7 +5,6 @@ checkpoint collate_sigresults:
     touch("motifs/.collate_sigresults.done")
   params:
     min_sigpeaks = config['cutoffs']['min_sigpeaks'],
-    perm_cutoff = config['cutoffs']['permutation_cutoff'],
     fdr_cutoff = config['cutoffs']['fdr_cutoff'],
     lfc_cutoff = config['cutoffs']['lfc_cutoff'],
   benchmark: "benchmarks/3_collate-sigresults.txt"
@@ -20,12 +19,12 @@ checkpoint collate_sigresults:
           _comp = Path(sigresult).parts[1]
           df = pd.read_table(_tsv, sep='\t')
           sig = df[df['FDR'] < params.fdr_cutoff]
-          if len(sig) > params.min_sigpeaks:
+          # Same peaks as the twogroup bed files.
+          up = sig[sig['logFC'] > params.lfc_cutoff]
+          down = sig[sig['logFC'] < -params.lfc_cutoff]
+          if len(up) + len(down) >= params.min_sigpeaks:
             output_folder = Path(f"motifs/{_comp}")
             output_folder.mkdir(parents=True, exist_ok=True)
-            # Upregs
-            up = sig[sig['logFC'] > params.lfc_cutoff]
-            down = sig[sig['logFC'] < -params.lfc_cutoff]
             for _df in [up, down]:
               if len(_df) > 0:
                 assert len(_df['group_assignment'].unique()) == 1, f"Multiple group assignments for up or down peaks in {_tsv}"
@@ -50,15 +49,9 @@ checkpoint collate_sigresults:
           #f"gp/{comp}/inttest_{comp}_{interaction}_postprocess.done" -> f"gp/{comp}/inttest_{comp}_{interaction}_k_table.tsv"
           _tsv = sigresult.replace("_postprocess.done", "_k_table.tsv")
           if Path(_tsv).exists():
+            # Only significant peaks. Motif folder: {comp}, or {comp}_{interaction} for an interaction test.
             df = pd.read_table(_tsv, sep='\t', index_col=0)
-            df = df[df["FDR"] < params.perm_cutoff]
-            _comp = Path(sigresult).parts[1]
-            if "inttest" in sigresult:
-              _name = Path(sigresult).name
-              _prefix = f"inttest_{_comp}_"
-              _suffix = "_postprocess.done"
-              _interaction_name = _name[len(_prefix):-len(_suffix)]
-              _comp += "_" + _interaction_name
+            _comp = Path(sigresult).name.removesuffix("_postprocess.done").removeprefix("inttest_")
             if not df.empty:
               output_folder = Path(f"motifs/{_comp}")
               output_folder.mkdir(parents=True, exist_ok=True)
