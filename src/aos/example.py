@@ -319,7 +319,9 @@ class AOSExample:
                     md5, url = entry, self.base_url + fname
                 wanted.append((dataset, fname, md5, url))
         if 'encode' in datasets:
-            wanted = [('encode', fname, md5, url) for fname, (url, md5) in ENCODE_REFERENCE.items()] + wanted
+            # Motifs come from zenodo, shared with immgen and cele.
+            jaspar = ('encode', 'jaspar_meme.txt', self.wanted_files['immgen']['jaspar_meme.txt'], self.base_url + 'jaspar_meme.txt')
+            wanted = [jaspar] + [('encode', fname, md5, url) for fname, (url, md5) in ENCODE_REFERENCE.items()] + wanted
             self.write_encode_tables()
 
         verified = 0
