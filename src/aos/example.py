@@ -39,6 +39,20 @@ day_ordinal:
   time_type: 'ordinal'
   order:
 """ + "".join(f"    - '{day}'\n" for day in ENCODE_DAYS.values()) + """  interaction: 'tissue'
+
+tissue:
+  type: reduced
+  reduced: '~day'
+
+forebrain_E11.5_vs_P0:
+  type: twogroup
+  design: ~tissue*day
+  E11.5:
+    tissue: 'forebrain'
+    day: 11.5
+  P0:
+    tissue: 'forebrain'
+    day: 19.5
 """
 
 
