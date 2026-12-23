@@ -16,6 +16,26 @@ COUNTS = pd.DataFrame(
 )
 
 
+def test_filter_peaks():
+    samples = [f"s{i}" for i in range(8)]
+    # The last peak holds nearly all reads: a count of 10 is ~10 CPM, 0 is not accessible.
+    counts = pd.DataFrame(
+        [[10] * 8, [10, 10] + [0] * 6, [10, 0, 0, 0, 10, 0, 0, 0], [1_000_000] * 8],
+        index=["everywhere", "one tissue", "scattered", "background"],
+        columns=samples,
+    )
+    groups = pd.DataFrame({"tissue": list("aabbbccc")}, index=samples)
+    assert list(gp_fitter.filter_peaks(counts).index) == ["everywhere", "background"]
+    assert list(gp_fitter.filter_peaks(counts, groups=groups[[]]).index) == ["everywhere", "background"]
+    # "scattered" passes in half of the samples of tissue a. Groups are matched by sample name, not by order.
+    by_tissue = gp_fitter.filter_peaks(counts, groups=groups[::-1])
+    assert list(by_tissue.index) == ["everywhere", "one tissue", "scattered", "background"]
+    # Any covariate counts, a covariate with a single level is the rule without groups.
+    groups["batch"] = "x"
+    assert list(gp_fitter.filter_peaks(counts, groups=groups).index) == list(by_tissue.index)
+    assert list(gp_fitter.filter_peaks(counts, groups=groups[["batch"]]).index) == ["everywhere", "background"]
+
+
 def test_scan_matches_direct_lml():
     F = np.column_stack([np.ones(12), COV == "b"]).astype(float)
     Q = null_space(F.T)

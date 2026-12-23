@@ -191,7 +191,7 @@ This can be specified as such:
       time_type: 'continuous'
 
 Note that here you cannot specify a design, and all covariates in the samplesheet will be included in the analysis by default.
-Peaks are first filtered: only peaks with at least 1 CPM in at least half of the samples are tested.
+Peaks are first filtered: only peaks with at least 1 CPM in at least half of the samples are tested. If the comparison has an `interaction`, this is half of the samples of at least one level of an interaction covariate, so that peaks that are only accessible in one level (e.g. one tissue) are tested too.
 Running the above comparison will run a Gaussian process regression per peak, and test whether the result is substantially different from a model with the covariates only (no time effect) by taking the marginal likelihood ratio between them.
 Covariates enter as fixed effects (similar to `~ covariates + time` in edgeR), and the smoothness is estimated per peak. The noise variance is estimated per peak and moderated towards a trend over mean accessibility, using the residuals of a model with time as a factor plus the covariates. This requires replicates per timepoint (per interaction level, for an interaction), which is checked at startup.
 Accessibility is log1p CPM, using the same TMM size factors as the scaled bigwigs. Since the likelihood ratio cannot be directly tested with a 'regular' chi-squared test, a permutation-based approach is used to calculate a p-value: the residuals of the null model (covariates only) are permuted (Freedman-Lane), and both models are refitted on every permutation.

@@ -237,10 +237,19 @@ def read_size_factors(path):
     return 1 / pd.read_csv(path, sep=" ", header=None, index_col=0).iloc[:, 0]
 
 
-def filter_peaks(count_matrix, min_cpm=1.0, min_frac=0.5):
-    """Peaks with CPM >= min_cpm in at least min_frac of the samples."""
-    cpm = count_matrix / count_matrix.sum(axis=0) * 1e6
-    return count_matrix[(cpm >= min_cpm).mean(axis=1) >= min_frac]
+def filter_peaks(count_matrix, min_cpm=1.0, min_frac=0.5, groups=None):
+    """Peaks with CPM >= min_cpm in at least min_frac of the samples.
+    groups (samples x covariates): in at least min_frac of the samples of at least one level of a covariate,
+    so that peaks accessible in a single level (e.g. one tissue) are kept."""
+    accessible = count_matrix / count_matrix.sum(axis=0) * 1e6 >= min_cpm
+    if groups is None or groups.shape[1] == 0:
+        return count_matrix[accessible.mean(axis=1) >= min_frac]
+    keep = np.zeros(len(count_matrix), bool)
+    for col in groups:
+        levels = groups.loc[count_matrix.columns, col].to_numpy()
+        for level in np.unique(levels):
+            keep |= (accessible.loc[:, levels == level].mean(axis=1) >= min_frac).to_numpy()
+    return count_matrix[keep]
 
 
 def log_cpm(count_matrix, size_factors=None):

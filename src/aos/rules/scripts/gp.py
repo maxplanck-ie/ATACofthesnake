@@ -4,7 +4,10 @@ from aos.gp_fitter import filter_peaks, read_counts, read_size_factors, run_gp, 
 
 params, output = snakemake.params, snakemake.output
 samplesheet = pd.read_csv(params.ss, sep="\t", index_col=0)
-counts = filter_peaks(read_counts(snakemake.input.mat)[samplesheet.index])
+# The time test uses the interaction covariates too, so that all tests of a comparison are on the same peaks.
+interactions = params.comparison.get("interaction", [])
+interactions = [interactions] if isinstance(interactions, str) else interactions
+counts = filter_peaks(read_counts(snakemake.input.mat)[samplesheet.index], groups=samplesheet[interactions])
 kwargs = dict(
     perms=params.permutations,
     gp_timesteps=params.gp_timesteps,
