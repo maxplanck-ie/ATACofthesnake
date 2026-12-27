@@ -165,7 +165,6 @@ def _lr(lml_full, lml_null):
     lr = 2 * (lml_full - lml_null)
     return np.where(lr < _LR_TOL, 0.0, lr)
 
-
 def _predict(Y, F, F_ref, grid, best_shape, best_ratio, B, prior):
     """Plug-in GLS posterior mean and std of the rows of Y at samples B, with fixed effects F_ref."""
     d0, s0 = prior
@@ -178,15 +177,20 @@ def _predict(Y, F, F_ref, grid, best_shape, best_ratio, B, prior):
         shape, s = grid.shapes[key // len(_RATIOS)], _RATIOS[key % len(_RATIOS)]
         K, Kx = _kernel(shape, grid.A, grid.A), _kernel(shape, B, grid.A)
         Vi = np.linalg.inv(s * K + np.eye(len(K)))
-        beta = np.linalg.pinv(F.T @ Vi @ F) @ F.T @ Vi @ Y[rows].T
+        FV_inv = np.linalg.pinv(F.T @ Vi @ F)
+        beta = FV_inv @ F.T @ Vi @ Y[rows].T
         R = Y[rows].T - F @ beta
         w = Vi @ R
         mean[rows] = (F_ref @ beta + s * Kx @ w).T
-        var = s * np.diag(_kernel(shape, B, B)) - s**2 * np.sum((Kx @ Vi) * Kx, axis=1)
+        G = F_ref - s * Kx @ Vi @ F
+        var = (
+            s * np.diag(_kernel(shape, B, B))
+            - s**2 * np.sum((Kx @ Vi) * Kx, axis=1)
+            + np.einsum("ij,jk,ik->i", G, FV_inv, G)
+        )
         sigma2 = ((R * w).sum(axis=0) + d0 * s0[rows]) / (m + d0)
         std[rows] = np.sqrt(np.clip(np.outer(sigma2, var), 0, None))
     return mean, std
-
 
 def _freedman_lane(Y, fitted, Q, prior, perms, rng):
     """perms permuted peaks, projected: a random peak's null fit plus its permuted residuals, and the peaks drawn.
