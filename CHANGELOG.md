@@ -1,5 +1,29 @@
 # Changelog
 
+## [1.0.0](https://github.com/maxplanck-ie/ATACofthesnake/compare/v0.19.2...v1.0.0) (2026-12-28)
+
+
+### ⚠ BREAKING CHANGES
+
+* GP on TMM log1p CPM with REML grid hyperparameters, empirical-Bayes moderated noise and a pooled Freedman-Lane permutation null
+* reduced-model and two-group tests use the edgeR QL F-test instead of the LRT test
+* drop pseudocount and gp_alpha ([#125](https://github.com/maxplanck-ie/ATACofthesnake/issues/125))
+
+### Features
+
+* drop pseudocount and gp_alpha ([#125](https://github.com/maxplanck-ie/ATACofthesnake/issues/125)) ([50e8367](https://github.com/maxplanck-ie/ATACofthesnake/commit/50e8367505b3476270d702beba61edfe41b7fbd4))
+* ENCODE example ([50e8367](https://github.com/maxplanck-ie/ATACofthesnake/commit/50e8367505b3476270d702beba61edfe41b7fbd4))
+* GP on TMM log1p CPM with REML grid hyperparameters, empirical-Bayes moderated noise and a pooled Freedman-Lane permutation null ([50e8367](https://github.com/maxplanck-ie/ATACofthesnake/commit/50e8367505b3476270d702beba61edfe41b7fbd4))
+* reduced-model and two-group tests use the edgeR QL F-test instead of the LRT test ([50e8367](https://github.com/maxplanck-ie/ATACofthesnake/commit/50e8367505b3476270d702beba61edfe41b7fbd4))
+
+
+### Bug Fixes
+
+* cap heatmap dimensions for large comparisons ([50e8367](https://github.com/maxplanck-ie/ATACofthesnake/commit/50e8367505b3476270d702beba61edfe41b7fbd4))
+* GP peak filter requires signal in half the samples of one level ([50e8367](https://github.com/maxplanck-ie/ATACofthesnake/commit/50e8367505b3476270d702beba61edfe41b7fbd4))
+* GP posterior std includes the uncertainty of the fixed effects ([50e8367](https://github.com/maxplanck-ie/ATACofthesnake/commit/50e8367505b3476270d702beba61edfe41b7fbd4))
+* TOBIAS rules include bai as input ([50e8367](https://github.com/maxplanck-ie/ATACofthesnake/commit/50e8367505b3476270d702beba61edfe41b7fbd4))
+
 ## [0.19.2](https://github.com/maxplanck-ie/ATACofthesnake/compare/v0.19.1...v0.19.2) (2026-11-22)
 
 
