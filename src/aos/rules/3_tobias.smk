@@ -1,6 +1,7 @@
 rule subsample_bams:
   input:
-    bams = lambda wildcards: expand('input/{sample}.bam', sample=FPDIC[wildcards.fp_group])
+    bams = lambda wildcards: expand('input/{sample}.bam', sample=FPDIC[wildcards.fp_group]),
+    bais = lambda wildcards: expand('input/{sample}.bam.bai', sample=FPDIC[wildcards.fp_group])
   output:
     finbam = 'footprints/bams/{fp_group}.bam',
     finbai = 'footprints/bams/{fp_group}.bam.bai',

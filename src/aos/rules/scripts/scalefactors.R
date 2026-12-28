@@ -6,7 +6,7 @@ suppressMessages(library(tools))
 mat = snakemake@input[[1]]
 outfile = snakemake@output[[1]]
 
-countmat <- read.csv(mat, sep='\t', header=TRUE)
+countmat <- read.csv(mat, sep='\t', header=TRUE, check.names=FALSE)
 rowmat <- paste(countmat[,1], countmat[,2], countmat[,3], sep='|')
 rownames(countmat) <- rowmat
 countmat <- as.matrix(countmat[,-(1:3),drop=FALSE])

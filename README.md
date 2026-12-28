@@ -11,7 +11,7 @@
 
 # ATACofthesnake
 
-Downstream processing of ATAC data, including QC, differential accessibility -, LRT - and timecourse analyses. Optional downstream motif analyses included.
+Downstream processing of ATAC data, including QC, differential accessibility -, reduced-model - and timecourse analyses. Optional downstream motif analyses included.
 Starting point are deduplicated BAM and/or CRAM files.
 
 ## Important
